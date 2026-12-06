@@ -138,7 +138,9 @@ pub fn dest_base(opts: &CopyOptions, item: &PhotoItem) -> Option<PathBuf> {
 pub struct CopyEntry {
     pub source: PathBuf,
     pub destination: PathBuf,
-    pub size: u64,
+    /// Bytes to copy, or `None` when the stat failed: an unknown size is left
+    /// out of [`CopyPlan::total_bytes`], never added as zero.
+    pub size: Option<u64>,
     /// Index into the items handed to [`plan_copy`].
     pub item: usize,
     /// An XMP sidecar, not a photo file.
@@ -213,7 +215,7 @@ pub fn plan_copy(items: &[&PhotoItem], opts: &CopyOptions) -> Result<CopyPlan, P
         .map(|item| facts_for(item, item.path(), opts.headline.as_deref()))
         .collect();
 
-    for (idx, item) in items.iter().enumerate() {
+    'photos: for (idx, item) in items.iter().enumerate() {
         let facts = &facts_all[idx];
         let folder = match opts.date_folders {
             DateFolders::None => PathBuf::new(),
@@ -237,20 +239,46 @@ pub fn plan_copy(items: &[&PhotoItem], opts: &CopyOptions) -> Result<CopyPlan, P
         };
         let dir = base.join(&folder);
 
-        // The files of this photo, each with its extension.
-        let mut files: Vec<(PathBuf, u64, bool)> =
-            vec![(item.primary.path.clone(), item.primary.size, false)];
-        if opts.partners {
-            files.extend(
-                item.secondary
-                    .iter()
-                    .map(|v| (v.path.clone(), v.size, false)),
-            );
+        // The files of this photo, each with its extension. A size the scan
+        // could not read is unknown, not zero, so the photo is skipped with
+        // a warning rather than copied into progress totals that would be
+        // silently short.
+        let mut files: Vec<(PathBuf, Option<u64>, bool)> = Vec::new();
+        let mut unknown_size: Option<&Path> = None;
+        for v in item.variants() {
+            if !opts.partners && v.path != item.primary.path {
+                continue;
+            }
+            match v.size {
+                Some(size) => files.push((v.path.clone(), Some(size), false)),
+                None => {
+                    unknown_size = Some(&v.path);
+                    break;
+                }
+            }
+        }
+        if let Some(source) = unknown_size {
+            plan.skipped.push(Skip {
+                source: source.to_path_buf(),
+                reason: "could not read file size".into(),
+            });
+            continue 'photos;
         }
         if opts.sidecars {
             let sc = item.sidecar_path();
             if sc.is_file() {
-                let size = fs::metadata(&sc).map(|m| m.len()).unwrap_or(0);
+                // A failed stat is unknown, not zero: the sidecar still
+                // copies, but its bytes stay out of the progress total.
+                let size = match fs::metadata(&sc) {
+                    Ok(m) => Some(m.len()),
+                    Err(err) => {
+                        log::warn!(
+                            "copy: cannot stat sidecar {}: {err}; its size is left out of the progress total",
+                            sc.display()
+                        );
+                        None
+                    }
+                };
                 files.push((sc, size, true));
             }
         }
@@ -322,7 +350,9 @@ pub fn plan_copy(items: &[&PhotoItem], opts: &CopyOptions) -> Result<CopyPlan, P
             let replace = dst.exists();
             plan.replacing += replace as usize;
             planned.insert(dst.clone());
-            plan.total_bytes += size;
+            if let Some(size) = size {
+                plan.total_bytes += size;
+            }
             plan.entries.push(CopyEntry {
                 source: src,
                 destination: dst,

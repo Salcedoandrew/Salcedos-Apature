@@ -1093,7 +1093,7 @@ mod tests {
             primary: Variant {
                 path: path.to_path_buf(),
                 kind: Kind::Jpeg,
-                size: 0,
+                size: Some(0),
                 modified: None,
             },
             secondary: Vec::new(),

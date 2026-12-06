@@ -574,6 +574,43 @@ mod tests {
     use super::*;
     use apature_core::tiff::testutil::build_le;
 
+    /// "No EXIF" and "could not read the file" must stay distinguishable:
+    /// the inspector says which one happened, so a permission error must not
+    /// collapse into `NotFound`.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_is_io_error_and_plain_bytes_are_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("notes.bin");
+        std::fs::write(&plain, b"not an image and no TIFF header").unwrap();
+        assert!(matches!(read(&plain), Err(ExifError::NotFound)));
+
+        let locked = dir.path().join("locked.jpg");
+        std::fs::write(&locked, b"\xFF\xD8\xFF\xD9").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Probe the denial itself: root and CAP_DAC_OVERRIDE ignore these
+        // bits, and then there is no unreadable file to test against.
+        let denied = std::fs::File::open(&locked).is_err();
+        let got = read(&locked);
+        // Restore before asserting, so a failed assertion cannot leave the
+        // temp dir unremovable.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if !denied {
+            eprintln!(
+                "skipping unreadable_file_is_io_error_and_plain_bytes_are_not_found: \
+                 permission bits do not deny this user (elevated privileges?)"
+            );
+            return;
+        }
+        assert!(
+            matches!(&got, Err(ExifError::Io(_))),
+            "an unreadable file is an Io error, not NotFound: {:?}",
+            got.err().map(|e| e.to_string())
+        );
+    }
+
     /// A little-endian TIFF with one ASCII entry in its first IFD.
     fn tiff_ascii(tag: u16, text: &str) -> Vec<u8> {
         let mut v = b"II*\0".to_vec();

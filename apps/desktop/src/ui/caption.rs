@@ -312,7 +312,7 @@ pub fn show_fields(app: &mut App, ctx: &egui::Context, t: &Theme) {
                 let delim = app.prefs.code_delimiter;
                 if app.prefs.codes_enabled && draft.fields.caption != before && draft.fields.caption.matches(delim).count() % 2 == 0 && draft.fields.caption.contains(delim) {
                     let vars = Vars {
-                        date: draft.date_created.as_deref().and_then(codes::parse_date).or_else(|| app.exif[draft.idx].as_ref().and_then(|e| e.date_time_original.as_deref()).and_then(codes::parse_date)),
+                        date: draft.date_created.as_deref().and_then(codes::parse_date).or_else(|| app.exif[draft.idx].summary().and_then(|e| e.date_time_original.as_deref()).and_then(codes::parse_date)),
                         credit: if draft.fields.credit.is_empty() { app.assignment.as_ref().and_then(|a| a.credit_line()) } else { Some(draft.fields.credit.clone()) },
                         headline: if draft.fields.headline.is_empty() { None } else { Some(draft.fields.headline.clone()) },
                     };

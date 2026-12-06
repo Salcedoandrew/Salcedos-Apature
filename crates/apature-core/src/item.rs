@@ -41,7 +41,9 @@ pub fn kind_for_extension(ext: &str) -> Option<Kind> {
 pub struct Variant {
     pub path: PathBuf,
     pub kind: Kind,
-    pub size: u64,
+    /// Bytes on disk. `None` means the scan could not stat the file; a stat
+    /// failure is unknown, not zero, so the UI must never print it as a size.
+    pub size: Option<u64>,
     pub modified: Option<SystemTime>,
 }
 

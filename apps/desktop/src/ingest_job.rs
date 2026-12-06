@@ -165,7 +165,8 @@ fn photo_item_from_entries(entries: &[&Entry]) -> Option<PhotoItem> {
         // size; its mtime comes from the file itself.
         let size = std::fs::metadata(&e.primary)
             .map(|m| m.len())
-            .unwrap_or(e.size);
+            .ok()
+            .or(Some(e.size));
         let modified = std::fs::metadata(&e.primary)
             .and_then(|m| m.modified())
             .ok();
@@ -276,7 +277,7 @@ mod tests {
             primary: Variant {
                 path: path.to_path_buf(),
                 kind: Kind::Jpeg,
-                size: fs::metadata(path).unwrap().len(),
+                size: Some(fs::metadata(path).unwrap().len()),
                 modified: None,
             },
             secondary: vec![],
@@ -398,13 +399,13 @@ mod tests {
             primary: Variant {
                 path: old_nef.clone(),
                 kind: Kind::Raw,
-                size: fs::metadata(&old_nef).unwrap().len(),
+                size: Some(fs::metadata(&old_nef).unwrap().len()),
                 modified: None,
             },
             secondary: vec![Variant {
                 path: old_jpg.clone(),
                 kind: Kind::Jpeg,
-                size: fs::metadata(&old_jpg).unwrap().len(),
+                size: Some(fs::metadata(&old_jpg).unwrap().len()),
                 modified: None,
             }],
         };

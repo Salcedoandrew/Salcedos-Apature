@@ -137,7 +137,7 @@ mod tests {
                 }
             )),
             kind: *k,
-            size: 1,
+            size: Some(1),
             modified: None,
         };
         PhotoItem {

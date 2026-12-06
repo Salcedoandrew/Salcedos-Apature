@@ -85,6 +85,33 @@ pub fn preview_evictions(
     out
 }
 
+/// What the folder open learned about one photo's EXIF. The old
+/// `Option<ExifSummary>` could not tell "the file has none" from "the read
+/// failed", and the OS error behind the failure was dropped.
+#[derive(Clone, Debug, Default)]
+pub enum ExifState {
+    /// Not read yet; a later decode may fill it in.
+    #[default]
+    Pending,
+    /// The summary was read. Boxed: `ExifSummary` is much larger than the
+    /// other variants, and there is one of these per photo.
+    Read(Box<ExifSummary>),
+    /// The file has no EXIF/TIFF structure at all.
+    Absent,
+    /// The read failed (permission, I/O); the OS error is kept for the UI.
+    Failed(String),
+}
+
+impl ExifState {
+    /// The summary, when the read succeeded.
+    pub fn summary(&self) -> Option<&ExifSummary> {
+        match self {
+            ExifState::Read(e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+}
+
 /// Everything that belongs to one open folder. The active tab's state lives
 /// directly in `App` (so the UI code reads `app.items` etc.); inactive tabs
 /// are parked here and swapped in with `switch_tab`.
@@ -93,9 +120,11 @@ pub struct TabState {
     pub items: Vec<PhotoItem>,
     pub marks: Vec<Marks>,
     pub conflicts: Vec<Vec<String>>,
-    pub exif: Vec<Option<ExifSummary>>,
+    pub exif: Vec<ExifState>,
     pub thumbs: Vec<Option<TextureHandle>>,
     pub thumb_err: Vec<Option<String>>,
+    /// Photos whose thumb or preview failed with an I/O error in this folder.
+    pub io_failed: HashSet<usize>,
     /// Items whose thumbnail has been decoded this session, whether it came
     /// from the disk cache or was written to it. The whole-folder warm-up in
     /// `schedule_thumbs` queues everything this flag leaves false, so an item
@@ -598,9 +627,16 @@ pub struct App {
     pub items: Vec<PhotoItem>,
     pub marks: Vec<Marks>,
     pub conflicts: Vec<Vec<String>>,
-    pub exif: Vec<Option<ExifSummary>>,
+    pub exif: Vec<ExifState>,
     pub thumbs: Vec<Option<TextureHandle>>,
     pub thumb_err: Vec<Option<String>>,
+    /// Photos whose thumb or preview failed with an I/O error: one aggregate
+    /// status covers them instead of per-file churn. Cleared by a reload,
+    /// which re-requests every thumbnail (the volume-recovery retry).
+    io_failed: HashSet<usize>,
+    /// The current status line is that aggregate, so a recovery may clear it
+    /// without wiping a message the user or another job put there.
+    io_status: bool,
     /// Items whose thumbnail has been decoded this session; see `TabState`.
     pub thumb_warmed: Vec<bool>,
     /// Upright size of the largest image each photo can show, from the
@@ -914,6 +950,8 @@ impl App {
             exif: Vec::new(),
             thumbs: Vec::new(),
             thumb_err: Vec::new(),
+            io_failed: HashSet::new(),
+            io_status: false,
             thumb_warmed: Vec::new(),
             native: Vec::new(),
             previews: HashMap::new(),
@@ -2709,7 +2747,7 @@ impl App {
                 .and_then(codes::parse_date)
                 .or_else(|| {
                     self.exif[draft.idx]
-                        .as_ref()
+                        .summary()
                         .and_then(|e| e.date_time_original.as_deref())
                         .and_then(codes::parse_date)
                 }),
@@ -2974,7 +3012,7 @@ impl App {
     /// The orientation the photo is shown at: the sidecar override, else the file's.
     pub fn effective_orientation(&self, idx: usize) -> u32 {
         let file_o = self.exif[idx]
-            .as_ref()
+            .summary()
             .map(|e| e.orientation)
             .unwrap_or(1)
             .max(1);
@@ -3198,7 +3236,7 @@ impl App {
     /// Move the active tab's state out of `App`, leaving empty fields behind.
     fn take_tab(&mut self) -> TabState {
         self.next_generation += 1;
-        TabState {
+        let t = TabState {
             folder: self.folder.take(),
             items: std::mem::take(&mut self.items),
             marks: std::mem::take(&mut self.marks),
@@ -3206,6 +3244,7 @@ impl App {
             exif: std::mem::take(&mut self.exif),
             thumbs: std::mem::take(&mut self.thumbs),
             thumb_err: std::mem::take(&mut self.thumb_err),
+            io_failed: std::mem::take(&mut self.io_failed),
             thumb_warmed: std::mem::take(&mut self.thumb_warmed),
             native: std::mem::take(&mut self.native),
             previews: std::mem::take(&mut self.previews),
@@ -3224,7 +3263,14 @@ impl App {
             stats: std::mem::take(&mut self.stats),
             caption_draft: self.caption_draft.take(),
             inspector_iptc: self.inspector_iptc.take(),
+        };
+        // The aggregate status line belongs to the folder being parked.
+        if self.io_status {
+            self.status.clear();
+            self.status_since = None;
+            self.io_status = false;
         }
+        t
     }
 
     fn put_tab(&mut self, t: TabState) {
@@ -3235,6 +3281,7 @@ impl App {
         self.exif = t.exif;
         self.thumbs = t.thumbs;
         self.thumb_err = t.thumb_err;
+        self.io_failed = t.io_failed;
         self.thumb_warmed = t.thumb_warmed;
         self.native = t.native;
         self.previews = t.previews;
@@ -3337,7 +3384,7 @@ impl App {
                 // Marks, conflicts and EXIF for every item up front: all three are
                 // cheap (sidecars are tiny, EXIF is a few page faults via mmap) and
                 // sorting by capture time needs them before the first frame.
-                let read: Vec<(Marks, Vec<String>, Option<ExifSummary>)> = items
+                let read: Vec<(Marks, Vec<String>, ExifState)> = items
                     .par_iter()
                     .map(|it| {
                         let src = items::read(it);
@@ -3357,7 +3404,16 @@ impl App {
                                 )
                             })
                             .collect();
-                        let e = apature_metadata::exif::read(it.path()).ok();
+                        // A failed read is not "no EXIF": keep the OS error
+                        // so the inspector can say which one happened.
+                        let e = match apature_metadata::exif::read(it.path()) {
+                            Ok(e) => ExifState::Read(Box::new(e)),
+                            Err(apature_metadata::exif::ExifError::NotFound) => ExifState::Absent,
+                            Err(err) => {
+                                log::warn!("exif: cannot read {}: {err}", it.path().display());
+                                ExifState::Failed(err.to_string())
+                            }
+                        };
                         (m, c, e)
                     })
                     .collect();
@@ -3368,6 +3424,11 @@ impl App {
                 self.exif = read.into_iter().map(|(_, _, e)| e).collect();
                 self.thumbs = vec![None; n];
                 self.thumb_err = vec![None; n];
+                // A reload forgets the I/O failures so every thumbnail is
+                // requested again: this is how the volume-recovery path
+                // (`folder_unplugged` → refresh_folder) retries them.
+                self.io_failed.clear();
+                self.io_status = false;
                 self.thumb_warmed = vec![false; n];
                 self.native = vec![None; n];
                 self.previews.clear();
@@ -3673,7 +3734,7 @@ impl App {
             // previous one joins its stack. Sorting by anything else still
             // stacks by capture time, so the groups never depend on the sort.
             let secs = |i: usize| -> Option<i64> {
-                let d = self.exif[i].as_ref()?.date_time_original.as_deref()?;
+                let d = self.exif[i].summary()?.date_time_original.as_deref()?;
                 let (y, mo, da) = apature_metadata::codes::parse_date(d)?;
                 let h: i64 = d.get(11..13)?.parse().ok()?;
                 let m: i64 = d.get(14..16)?.parse().ok()?;
@@ -3731,6 +3792,42 @@ impl App {
 
     // ----- background results ------------------------------------------------
 
+    fn io_failure_status(&self) -> String {
+        let n = self.io_failed.len();
+        format!(
+            "{n} photo{} could not be read from this volume · check the drive is connected",
+            if n == 1 { "" } else { "s" }
+        )
+    }
+
+    /// One status line for every thumb/preview that failed on I/O, never one
+    /// per file. Decode failures (a corrupt file) do not reach here: they
+    /// keep their own per-file glyph or message.
+    fn note_io_failure(&mut self, idx: usize) {
+        if !self.io_failed.insert(idx) {
+            return;
+        }
+        self.status = self.io_failure_status();
+        self.status_since = Some(Instant::now());
+        self.io_status = true;
+    }
+
+    /// A file that decodes now means the volume recovered, not the file: drop
+    /// it from the aggregate and clear the line once nothing is left failing.
+    fn clear_io_failure(&mut self, idx: usize) {
+        if !self.io_failed.remove(&idx) || !self.io_status {
+            return;
+        }
+        if self.io_failed.is_empty() {
+            self.status.clear();
+            self.status_since = None;
+            self.io_status = false;
+        } else {
+            self.status = self.io_failure_status();
+            self.status_since = Some(Instant::now());
+        }
+    }
+
     fn drain_results(&mut self, ctx: &egui::Context) {
         let mut n = 0;
         while let Some(done) = self.pool.try_recv() {
@@ -3742,11 +3839,19 @@ impl App {
             if !done.belongs_to(self.generation, item_path) {
                 continue;
             }
-            if let (Some(e), None) = (done.exif, &self.exif[done.idx]) {
-                self.exif[done.idx] = Some(e);
+            // A decode only ever has a summary from the file's own bytes; a
+            // summary fills a slot the folder open left empty. A failed read
+            // stays failed (it is not retried per frame) until the folder is
+            // opened again — the volume poll's recovery path reopens it when
+            // an unplugged drive comes back.
+            if let Some(e) = done.exif {
+                if !matches!(self.exif[done.idx], ExifState::Read(_)) {
+                    self.exif[done.idx] = ExifState::Read(Box::new(e));
+                }
             }
             match done.result {
                 Ok(rgb) => {
+                    self.clear_io_failure(done.idx);
                     if let (Some(n), Some(slot)) = (done.native, self.native.get_mut(done.idx)) {
                         *slot = Some(n);
                     }
@@ -3780,10 +3885,15 @@ impl App {
                     }
                 }
                 Err(e) => {
+                    // The per-file glyph stays for every failure; a decode
+                    // failure also keeps its per-file preview message.
                     if done.kind == JobKind::Thumb {
                         self.thumb_err[done.idx] = Some(e);
-                    } else {
+                    } else if !done.io_error {
                         self.status = format!("Preview failed: {e}");
+                    }
+                    if done.io_error {
+                        self.note_io_failure(done.idx);
                     }
                 }
             }
@@ -4037,7 +4147,7 @@ impl App {
         for &i in &targets {
             let item = &self.items[i];
             let file_o = self.exif[i]
-                .as_ref()
+                .summary()
                 .map(|e| e.orientation)
                 .or_else(|| {
                     apature_metadata::exif::read(item.path())
@@ -6158,7 +6268,7 @@ mod export_names_tests {
             primary: Variant {
                 path: src.clone(),
                 kind: Kind::Jpeg,
-                size: 0,
+                size: Some(0),
                 modified: None,
             },
             secondary: Vec::new(),

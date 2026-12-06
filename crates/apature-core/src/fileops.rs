@@ -280,7 +280,7 @@ mod tests {
                 Variant {
                     path: p,
                     kind: if *e == "NEF" { Kind::Raw } else { Kind::Jpeg },
-                    size: 1,
+                    size: Some(1),
                     modified: None,
                 }
             })

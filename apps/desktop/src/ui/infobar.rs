@@ -44,7 +44,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, t: &Theme) {
                         app.view.len(),
                         it.display_name()
                     );
-                    if let Some(e) = &app.exif[app.cursor] {
+                    if let Some(e) = app.exif[app.cursor].summary() {
                         let ex = e.exposure_line();
                         if !ex.is_empty() {
                             right = format!("{right}  ·  {ex}");
@@ -87,15 +87,22 @@ pub fn show(app: &mut App, ctx: &egui::Context, t: &Theme) {
                     }
                     let sel = app.selection.len();
                     if sel > 1 {
-                        let bytes: u64 = app
+                        // `Option` sums stay `None` when any file's size is
+                        // unknown, so the strip says so instead of adding a
+                        // silent zero.
+                        let bytes: Option<u64> = app
                             .selection
                             .targets(app.cursor)
                             .iter()
                             .filter_map(|&i| app.items.get(i))
-                            .map(|it| it.variants().map(|v| v.size).sum::<u64>())
+                            .map(|it| it.variants().map(|v| v.size).sum::<Option<u64>>())
                             .sum();
+                        let total = match bytes {
+                            Some(b) => human(b),
+                            None => "size unknown".to_string(),
+                        };
                         ui.label(super::mono(
-                            format!("·  {sel} selected ({})", human(bytes)),
+                            format!("·  {sel} selected ({total})"),
                             10.5,
                             t.accent,
                         ));

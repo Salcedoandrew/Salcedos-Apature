@@ -5,7 +5,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Vec2};
 use apature_core::{ColorClass, Kind, Rating};
 
 use super::tokens::{Theme, INSPECTOR_RANGE, S1, S2, S3, S4};
-use crate::app::App;
+use crate::app::{App, ExifState};
 use crate::commands::Command;
 
 fn kv(ui: &mut egui::Ui, t: &Theme, rows: &[(&str, String)]) {
@@ -216,7 +216,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, t: &Theme) {
                         // then camera details, then the files.
                         let mut rows: Vec<(&str, String)> = Vec::new();
                         match &app.exif[idx] {
-                            Some(e) => {
+                            ExifState::Read(e) => {
                                 let cam = e.camera_line();
                                 if !cam.is_empty() {
                                     rows.push(("Camera", cam));
@@ -240,15 +240,26 @@ pub fn show(app: &mut App, ctx: &egui::Context, t: &Theme) {
                                     );
                                 }
                             }
-                            None => {
-                                // The summary is read for every file when the
-                                // folder opens, so an empty slot means the file
-                                // has none, not that the read is still running.
+                            // The summary is read for every file when the
+                            // folder opens, so this means the file has none,
+                            // not that the read is still running.
+                            ExifState::Absent => {
                                 ui.label(
                                     RichText::new("No EXIF in this file")
                                         .size(11.0)
                                         .color(t.muted),
                                 );
+                            }
+                            ExifState::Failed(err) => {
+                                ui.label(
+                                    RichText::new("EXIF could not be read")
+                                        .size(11.0)
+                                        .color(t.reject),
+                                )
+                                .on_hover_text(err);
+                            }
+                            ExifState::Pending => {
+                                ui.label(RichText::new("Reading EXIF…").size(11.0).color(t.muted));
                             }
                         }
                         // File rows (formerly the Files section).
@@ -261,10 +272,13 @@ pub fn show(app: &mut App, ctx: &egui::Context, t: &Theme) {
                                 Kind::Png => "PNG",
                                 Kind::Heic => "HEIC",
                             };
-                            rows.push((
-                                k,
-                                format!("{} · {:.1} MB", v.file_name(), v.size as f64 / 1e6),
-                            ));
+                            // A size the scan could not stat is unknown, so
+                            // it shows as an em dash, never as "0.0 MB".
+                            let size = match v.size {
+                                Some(b) => format!("{:.1} MB", b as f64 / 1e6),
+                                None => "—".to_string(),
+                            };
+                            rows.push((k, format!("{} · {size}", v.file_name())));
                         }
                         let sc = it.sidecar_path();
                         // From the scan's listing: this runs on every frame and
