@@ -440,7 +440,7 @@ fn draw_pane(
         app.view.len()
     );
     let mut line2 = Vec::new();
-    if let Some(e) = &app.exif[idx] {
+    if let Some(e) = app.exif[idx].summary() {
         let ex = e.exposure_line();
         if !ex.is_empty() {
             line2.push(ex);

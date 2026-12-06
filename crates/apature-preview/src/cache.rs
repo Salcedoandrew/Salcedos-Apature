@@ -26,8 +26,14 @@ impl ThumbCache {
     }
 
     /// Cache key for a file. `modified`/`size` come from the directory scan so
-    /// no extra stat is needed.
-    pub fn key(path: &Path, size: u64, modified: Option<SystemTime>, long_side: u32) -> String {
+    /// no extra stat is needed; an unknown size (`None`) hashes as its own
+    /// state, never as zero bytes.
+    pub fn key(
+        path: &Path,
+        size: Option<u64>,
+        modified: Option<SystemTime>,
+        long_side: u32,
+    ) -> String {
         let mut h = DefaultHasher::new();
         path.hash(&mut h);
         size.hash(&mut h);
@@ -141,7 +147,7 @@ mod tests {
             height: 32,
             data: vec![128; 32 * 32 * 3],
         };
-        let key = |i: u64| ThumbCache::key(Path::new("/a/b.NEF"), i, None, 320);
+        let key = |i: u64| ThumbCache::key(Path::new("/a/b.NEF"), Some(i), None, 320);
         for i in 0..4u64 {
             cache.put(&key(i), &img).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -168,13 +174,13 @@ mod tests {
             height: 2,
             data: vec![200; 24],
         };
-        let key = ThumbCache::key(Path::new("/a/b.NEF"), 10, None, 320);
+        let key = ThumbCache::key(Path::new("/a/b.NEF"), Some(10), None, 320);
         assert!(!cache.contains(&key));
         cache.put(&key, &img).unwrap();
         assert!(cache.contains(&key));
         let back = cache.get(&key).unwrap();
         assert_eq!((back.width, back.height), (4, 2));
-        let other = ThumbCache::key(Path::new("/a/b.NEF"), 11, None, 320);
+        let other = ThumbCache::key(Path::new("/a/b.NEF"), Some(11), None, 320);
         assert_ne!(key, other);
     }
 }

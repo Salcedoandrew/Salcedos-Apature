@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 
 use apature_metadata::ExifSummary;
-use apature_preview::{Rgb, Source, ThumbCache};
+use apature_preview::{Rgb, Source, SourceError, ThumbCache};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum JobKind {
@@ -26,7 +26,8 @@ pub struct Job {
     pub idx: usize,
     pub kind: JobKind,
     pub path: PathBuf,
-    pub size: u64,
+    /// From the scan: `None` when the file could not be stat'ed.
+    pub size: Option<u64>,
     pub modified: Option<SystemTime>,
     pub long_side: u32,
     /// Generation of the folder this job belongs to; stale results are dropped.
@@ -41,6 +42,10 @@ pub struct Done {
     /// only while that slot still holds this path (see [`Done::belongs_to`]).
     pub path: PathBuf,
     pub result: Result<Rgb, String>,
+    /// The failure was opening/reading the file (`SourceError::Io`), not
+    /// decoding its pixels: the volume is the suspect, not the photo. The
+    /// app aggregates these into one status instead of one per file.
+    pub io_error: bool,
     pub exif: Option<ExifSummary>,
     pub millis: f32,
     pub cache_hit: bool,
@@ -274,6 +279,7 @@ fn worker_loop(s: Arc<Shared>) {
                     generation: job.generation,
                     path: job.path.clone(),
                     result: Err(format!("decode panicked: {msg}")),
+                    io_error: false,
                     exif: None,
                     millis: 0.0,
                     cache_hit: false,
@@ -325,8 +331,8 @@ fn run(s: &Shared, job: &Job) -> Done {
     let key = ThumbCache::key(&job.path, job.size, job.modified, job.long_side);
 
     let mut native: Option<[u32; 2]> = None;
-    let result: Result<(Rgb, Option<ExifSummary>, bool), String> = (|| {
-        let src = Source::open(&job.path).map_err(|e| e.to_string())?;
+    let result: Result<(Rgb, Option<ExifSummary>, bool), SourceError> = (|| {
+        let src = Source::open(&job.path)?;
         // The thumbnail cache remembers the original's size, and scanning a
         // RAW for its embedded JPEGs is the expensive part of a warm hit.
         native = if job.kind == JobKind::Thumb {
@@ -354,7 +360,7 @@ fn run(s: &Shared, job: &Job) -> Done {
             JobKind::Thumb => job.long_side * 2,
             JobKind::Preview => job.long_side,
         };
-        let rgb = src.decode_for(target).map_err(|e| e.to_string())?;
+        let rgb = src.decode_for(target)?;
         // The decoder stops at the nearest DCT scale at or above the target;
         // when it could not reach the target, this is everything the file has.
         let full = job.kind == JobKind::Preview && rgb.long_side() <= job.long_side;
@@ -380,14 +386,17 @@ fn run(s: &Shared, job: &Job) -> Done {
         Ok((rgb, exif, full))
     })();
 
-    let (result, exif, full) = match result {
+    let (result, exif, full, io_error) = match result {
         Ok((rgb, exif, full)) => {
             let file_o = exif.as_ref().map(|e| e.orientation).unwrap_or(1);
             let rgb = sidecar_orientation(&job.path, file_o, rgb);
             native = native.map(|n| upright(n, [rgb.width, rgb.height]));
-            (Ok(rgb), exif, full)
+            (Ok(rgb), exif, full, false)
         }
-        Err(e) => (Err(e), None, false),
+        Err(e) => {
+            let io_error = matches!(e, SourceError::Io { .. });
+            (Err(e.to_string()), None, false, io_error)
+        }
     };
     Done {
         idx: job.idx,
@@ -395,6 +404,7 @@ fn run(s: &Shared, job: &Job) -> Done {
         generation: job.generation,
         path: job.path.clone(),
         result,
+        io_error,
         exif,
         millis: t0.elapsed().as_secs_f32() * 1000.0,
         cache_hit,
@@ -427,6 +437,7 @@ mod tests {
             generation,
             path: PathBuf::from(path),
             result: Err("x".into()),
+            io_error: false,
             exif: None,
             millis: 0.0,
             cache_hit: false,
@@ -449,7 +460,7 @@ mod tests {
             idx,
             kind,
             path: PathBuf::from(format!("/x/{idx}.jpg")),
-            size: 0,
+            size: Some(0),
             modified: None,
             long_side: 100,
             generation: 0,

@@ -82,11 +82,27 @@ pub fn scan(dir: &Path, opts: &ScanOptions) -> Result<Vec<PhotoItem>, ScanError>
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let meta = entry.metadata().ok();
+        // A stat can fail transiently on a card reader or a network volume,
+        // so retry once before the size becomes unknown. A failure that
+        // survives the retry is logged: silently recording 0 here is what
+        // made a whole unreadable folder show as "0.0 MB".
+        let meta = match entry.metadata() {
+            Ok(m) => Some(m),
+            Err(first) => match std::fs::metadata(path) {
+                Ok(m) => Some(m),
+                Err(retry) => {
+                    log::warn!(
+                        "scan: cannot stat {}: {retry} (first attempt: {first})",
+                        path.display()
+                    );
+                    None
+                }
+            },
+        };
         let variant = Variant {
             path: path.to_path_buf(),
             kind,
-            size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            size: meta.as_ref().map(|m| m.len()),
             modified: meta.and_then(|m| m.modified().ok()),
         };
         groups
@@ -250,5 +266,51 @@ mod tests {
         crate::sidecars::note_written(&sc);
         assert!(items[0].has_sidecar());
         assert_eq!(items[0].sidecar_path(), sc);
+    }
+
+    /// The 2026-11-17 Work Drive shape: a volume that answers `readdir` but
+    /// refuses stat on the entries inside. Mode 400 (read, no execute) does
+    /// exactly that. The scan must still list the files and record an unknown
+    /// size, never `Some(0)`: the old `unwrap_or(0)` showed the card as
+    /// 0.0 MB with no error.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_stat_is_unknown_size_not_zero() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("card");
+        fs::create_dir(&dir).unwrap();
+        for name in ["IMG_0001.CR3", "IMG_0002.CR3"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let items = scan(&dir, &ScanOptions::default()).unwrap();
+        assert!(items.iter().all(|i| i.primary.size == Some(1)));
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o400)).unwrap();
+        let scanned = scan(&dir, &ScanOptions::default());
+        // Restore before asserting, so a failed assertion cannot leave the
+        // temp dir unremovable.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let items = scanned.expect("a listing-only volume still scans");
+        assert_eq!(items.len(), 2, "the files are still listed");
+        assert!(
+            items.iter().all(|i| i.primary.size.is_none()),
+            "a failed stat is unknown, not zero: {:?}",
+            items.iter().map(|i| i.primary.size).collect::<Vec<_>>()
+        );
+        assert!(items.iter().all(|i| i.primary.modified.is_none()));
+    }
+
+    /// A successful stat of an empty file is a known size: `Some(0)`, which
+    /// the UI shows as 0 bytes and which is not the unknown state.
+    #[test]
+    fn an_empty_file_has_a_known_zero_size() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("empty.jpg"), b"").unwrap();
+        let items = scan(dir.path(), &ScanOptions::default()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].primary.size, Some(0));
     }
 }

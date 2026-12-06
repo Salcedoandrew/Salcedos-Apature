@@ -524,6 +524,16 @@ pub fn build_plan(opts: &Options, ledger: &Ledger) -> Result<Plan, PlanError> {
         // item below, so a RAW+JPEG pair never splits across stems.
         let mut pending: Vec<PendingVariant> = Vec::new();
         for v in &variants {
+            // The scan could not stat this file, so its size is unknown. A
+            // plan whose byte total silently treats it as empty is refused
+            // here instead, the same way an unreadable fingerprint is.
+            let Some(size) = v.size else {
+                plan.skipped.push(Skip {
+                    source: v.path.clone(),
+                    reason: "could not read file size".into(),
+                });
+                continue;
+            };
             // Read once: the ledger check and the entry share it.
             let fp = fingerprint(&v.path);
             if opts.only_new {
@@ -571,7 +581,7 @@ pub fn build_plan(opts: &Options, ledger: &Ledger) -> Result<Plan, PlanError> {
             };
             pending.push(PendingVariant {
                 source: v.path.clone(),
-                size: v.size,
+                size,
                 fingerprint: fp.ok(),
                 stem,
                 ext,

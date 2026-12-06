@@ -201,4 +201,27 @@ mod tests {
         assert_eq!((rgb.width, rgb.height), (40, 30));
         assert!(rgb.data.chunks(3).all(|p| p == [10, 20, 30]));
     }
+
+    /// A file that cannot be opened is a volume problem, not a corrupt
+    /// picture: it must classify as `Io` so the app aggregates it once
+    /// instead of reporting one preview failure per file.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_an_io_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.jpg");
+        std::fs::write(&path, b"\xFF\xD8\xFF\xD9").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let got = Source::open(&path);
+        // Restore before asserting, so a failed assertion cannot leave the
+        // temp dir unremovable.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            matches!(&got, Err(SourceError::Io { .. })),
+            "an unreadable file must be Io, not Decode or NoPreview: {:?}",
+            got.err().map(|e| e.to_string())
+        );
+    }
 }

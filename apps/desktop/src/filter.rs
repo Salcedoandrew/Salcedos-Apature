@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 
 use apature_core::{Marks, PhotoItem};
-use apature_metadata::ExifSummary;
+
+use crate::app::ExifState;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
@@ -134,7 +135,7 @@ impl Sort {
 pub fn build_view(
     items: &[PhotoItem],
     marks: &[Marks],
-    exif: &[Option<ExifSummary>],
+    exif: &[ExifState],
     filter: &Filter,
     sort: Sort,
     reversed: bool,
@@ -146,8 +147,8 @@ pub fn build_view(
     match sort {
         Sort::Name => {} // scan order is already by name
         Sort::CaptureTime => view.sort_by(|&a, &b| {
-            let ka = exif[a].as_ref().and_then(|e| e.date_time_original.clone());
-            let kb = exif[b].as_ref().and_then(|e| e.date_time_original.clone());
+            let ka = exif[a].summary().and_then(|e| e.date_time_original.clone());
+            let kb = exif[b].summary().and_then(|e| e.date_time_original.clone());
             ka.cmp(&kb).then_with(|| name(a).cmp(&name(b)))
         }),
         Sort::Rating => view.sort_by(|&a, &b| {
@@ -181,13 +182,14 @@ pub fn build_view(
 mod tests {
     use super::*;
     use apature_core::{ColorClass, Kind, Rating, Variant};
+    use apature_metadata::ExifSummary;
     use std::path::PathBuf;
 
     fn item(name: &str, pair: bool) -> PhotoItem {
         let v = |n: &str, k: Kind| Variant {
             path: PathBuf::from(n),
             kind: k,
-            size: 1,
+            size: Some(1),
             modified: None,
         };
         PhotoItem {
@@ -250,7 +252,11 @@ mod tests {
             date_time_original: Some("2026:10:06 13:00:00".into()),
             ..Default::default()
         };
-        let exif = vec![Some(e0), None, Some(e2)];
+        let exif = vec![
+            ExifState::Read(Box::new(e0)),
+            ExifState::Absent,
+            ExifState::Read(Box::new(e2)),
+        ];
         assert_eq!(
             build_view(&items, &marks, &exif, &Filter::default(), Sort::Name, false),
             vec![0, 1, 2]
