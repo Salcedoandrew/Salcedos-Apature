@@ -3,7 +3,7 @@
 All notable, user-visible changes. Versions follow semantic versioning;
 0.x while the app is finding its shape.
 
-## [Unreleased]
+## [0.2.2] — 2026-12-06
 
 ### Fixed
 - A volume that lists a folder but refuses to read the files in it (some cloud and network drives behave this way) no longer shows every photo as 0.0 MB with blank EXIF. A file whose size cannot be read now shows as size unknown, the inspector says when EXIF could not be read instead of looking like the file has none, and unreadable photos share one status line asking you to check the drive. Ingest skips a photo it cannot size, with the reason shown, instead of counting it as an empty file.
