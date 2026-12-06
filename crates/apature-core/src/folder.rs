@@ -288,10 +288,20 @@ mod tests {
         assert!(items.iter().all(|i| i.primary.size == Some(1)));
 
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o400)).unwrap();
+        // Probe the denial itself: root and CAP_DAC_OVERRIDE ignore these
+        // bits, and then the test cannot exercise a failed stat at all.
+        let denied = fs::metadata(dir.join("IMG_0001.CR3")).is_err();
         let scanned = scan(&dir, &ScanOptions::default());
         // Restore before asserting, so a failed assertion cannot leave the
         // temp dir unremovable.
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        if !denied {
+            eprintln!(
+                "skipping a_failed_stat_is_unknown_size_not_zero: \
+                 permission bits do not deny this user (elevated privileges?)"
+            );
+            return;
+        }
 
         let items = scanned.expect("a listing-only volume still scans");
         assert_eq!(items.len(), 2, "the files are still listed");

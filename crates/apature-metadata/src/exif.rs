@@ -590,10 +590,20 @@ mod tests {
         let locked = dir.path().join("locked.jpg");
         std::fs::write(&locked, b"\xFF\xD8\xFF\xD9").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Probe the denial itself: root and CAP_DAC_OVERRIDE ignore these
+        // bits, and then there is no unreadable file to test against.
+        let denied = std::fs::File::open(&locked).is_err();
         let got = read(&locked);
         // Restore before asserting, so a failed assertion cannot leave the
         // temp dir unremovable.
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if !denied {
+            eprintln!(
+                "skipping unreadable_file_is_io_error_and_plain_bytes_are_not_found: \
+                 permission bits do not deny this user (elevated privileges?)"
+            );
+            return;
+        }
         assert!(
             matches!(&got, Err(ExifError::Io(_))),
             "an unreadable file is an Io error, not NotFound: {:?}",
