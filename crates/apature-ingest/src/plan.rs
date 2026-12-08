@@ -255,24 +255,80 @@ pub fn example_names(opts: &Options, facts: &Facts) -> Result<(String, String), 
     Ok((folder, name))
 }
 
+/// What a companion path turned out to be. `Absent` and `Failed` must stay
+/// distinct: a failed stat is not "there is no companion", and treating it
+/// that way silently dropped a voice memo or sidecar from the ingest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CompanionStat {
+    File(u64),
+    Absent,
+    Failed(String),
+}
+
+/// One stat of a companion path, with absence told apart from failure.
+/// `symlink_metadata` first, so a link itself is never mistaken for a
+/// missing file: a link to a file counts as the file, a link whose target
+/// cannot be statted is a failure, not an absence.
+pub(crate) fn stat_companion(p: &Path) -> CompanionStat {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_file() => CompanionStat::File(m.len()),
+        Ok(m) if m.file_type().is_symlink() => match std::fs::metadata(p) {
+            Ok(t) if t.is_file() => CompanionStat::File(t.len()),
+            Ok(_) => CompanionStat::Absent,
+            Err(e) => CompanionStat::Failed(e.to_string()),
+        },
+        Ok(_) => CompanionStat::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CompanionStat::Absent,
+        Err(e) => CompanionStat::Failed(e.to_string()),
+    }
+}
+
 /// Files that belong to `item` but are not photos: a voice memo with the
 /// same stem (Nikon and Canon write `DSC_0001.WAV`) and an XMP sidecar that
-/// is already on the card. Either case of extension is found.
-pub fn companions(item: &PhotoItem) -> Vec<PathBuf> {
+/// is already on the card. Either case of extension is found. A companion
+/// that exists but cannot be statted is returned as a skip with the reason,
+/// so the photo is not recorded as ingested without it.
+pub fn companions(item: &PhotoItem) -> (Vec<PathBuf>, Vec<Skip>) {
+    companions_with(item, stat_companion)
+}
+
+fn companions_with(
+    item: &PhotoItem,
+    stat: impl Fn(&Path) -> CompanionStat,
+) -> (Vec<PathBuf>, Vec<Skip>) {
     let mut out = Vec::new();
+    let mut failed = Vec::new();
     let base = &item.primary.path;
     for ext in ["WAV", "wav"] {
         let p = base.with_extension(ext);
-        if p.is_file() && !out.contains(&p) {
-            out.push(p);
-            break;
+        match stat(&p) {
+            CompanionStat::File(_) => {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+                break;
+            }
+            // Not a file of that case; try the other spelling.
+            CompanionStat::Absent => {}
+            CompanionStat::Failed(e) => {
+                failed.push(Skip {
+                    source: p,
+                    reason: format!("could not read companion: {e}"),
+                });
+                break;
+            }
         }
     }
     let sc = item.sidecar_path();
-    if sc.is_file() {
-        out.push(sc);
+    match stat(&sc) {
+        CompanionStat::File(_) => out.push(sc),
+        CompanionStat::Absent => {}
+        CompanionStat::Failed(e) => failed.push(Skip {
+            source: sc,
+            reason: format!("could not read companion: {e}"),
+        }),
     }
-    out
+    (out, failed)
 }
 
 /// The card subfolder a file sits in, relative to the source, with every
@@ -422,6 +478,14 @@ fn free_suffix(
 }
 
 pub fn build_plan(opts: &Options, ledger: &Ledger) -> Result<Plan, PlanError> {
+    build_plan_with(opts, ledger, &stat_companion)
+}
+
+fn build_plan_with(
+    opts: &Options,
+    ledger: &Ledger,
+    stat: &dyn Fn(&Path) -> CompanionStat,
+) -> Result<Plan, PlanError> {
     if opts.primary.starts_with(&opts.source) || opts.source.starts_with(&opts.primary) {
         return Err(PlanError::Nested);
     }
@@ -514,11 +578,15 @@ pub fn build_plan(opts: &Options, ledger: &Ledger) -> Result<Plan, PlanError> {
         let mut added_any = false;
         // The stem the photo ended up with, so companions follow a suffix.
         let mut placed_stem: Option<String> = None;
-        let item_companions = if opts.copy_companions {
-            companions(item)
+        let (item_companions, companion_failures) = if opts.copy_companions {
+            companions_with(item, stat)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
+        // A companion we could not stat leaves the photo out of the ledger:
+        // the copies may still succeed, but "only new" must offer the
+        // photo again so the memo or sidecar is not lost for good.
+        let companions_unreadable = !companion_failures.is_empty();
         let companion_exts: Vec<String> = item_companions
             .iter()
             .map(|c| {
@@ -590,7 +658,7 @@ pub fn build_plan(opts: &Options, ledger: &Ledger) -> Result<Plan, PlanError> {
             pending.push(PendingVariant {
                 source: v.path.clone(),
                 size,
-                fingerprint: fp.ok(),
+                fingerprint: if companions_unreadable { None } else { fp.ok() },
                 stem,
                 ext,
             });
@@ -635,6 +703,10 @@ pub fn build_plan(opts: &Options, ledger: &Ledger) -> Result<Plan, PlanError> {
             );
             added_any = true;
         }
+        // Record companion stat failures even when the photo itself was not
+        // planned (filtered out above): the skip is the only trace that a
+        // memo or sidecar could not be read.
+        plan.skipped.extend(companion_failures);
         if added_any {
             let stem = placed_stem.unwrap_or_default();
             for c in item_companions {
@@ -818,6 +890,97 @@ mod tests {
         assert_eq!(plain.companions, 0);
         assert_eq!(rel(&plain.entries[0].primary), "Work/BDAY/BDAY-001.NEF");
         assert_eq!(plain.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_voice_memo_that_cannot_be_statted_is_a_skip_and_keeps_the_photo_out_of_the_ledger() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("CARD");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("DSC_0001.JPG"), b"photo").unwrap();
+        fs::write(src.join("DSC_0001.WAV"), b"memo").unwrap();
+        let opts = Options {
+            source: src.clone(),
+            primary: t.path().join("P"),
+            folder_template: String::new(),
+            only_new: true,
+            ..Default::default()
+        };
+        // The memo exists but its stat fails (unreadable volume): it must
+        // not vanish silently while the ledger marks the photo done.
+        let stat = |p: &Path| {
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+                CompanionStat::Failed("Permission denied".into())
+            } else {
+                stat_companion(p)
+            }
+        };
+        let mut ledger = Ledger::in_memory();
+        let plan = build_plan_with(&opts, &ledger, &stat).unwrap();
+        assert_eq!(plan.entries.len(), 1, "only the photo is planned");
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].source, src.join("DSC_0001.WAV"));
+        assert!(
+            plan.skipped[0].reason.contains("could not read companion"),
+            "{}",
+            plan.skipped[0].reason
+        );
+        assert!(
+            plan.entries[0].fingerprint.is_none(),
+            "no fingerprint: the photo must stay out of the ledger"
+        );
+        let report = crate::run::run(
+            &plan,
+            &mut ledger,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        );
+        assert_eq!(report.files_ok(), 1);
+        assert!(
+            ledger.is_empty(),
+            "the photo is not done while its memo could not be read"
+        );
+        // Once the memo can be statted, "only new" offers both again.
+        let again = build_plan(&opts, &ledger).unwrap();
+        assert_eq!(again.entries.len(), 2);
+        assert!(again.entries[0].fingerprint.is_some());
+    }
+
+    #[test]
+    fn a_sidecar_that_cannot_be_statted_is_a_skip_and_keeps_the_photo_out_of_the_ledger() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("CARD");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("DSC_0001.NEF"), b"raw").unwrap();
+        fs::write(src.join("DSC_0001.XMP"), b"<xmp/>").unwrap();
+        let opts = Options {
+            source: src.clone(),
+            primary: t.path().join("P"),
+            folder_template: String::new(),
+            only_new: true,
+            ..Default::default()
+        };
+        let stat = |p: &Path| {
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp")) {
+                CompanionStat::Failed("Permission denied".into())
+            } else {
+                stat_companion(p)
+            }
+        };
+        let plan = build_plan_with(&opts, &Ledger::in_memory(), &stat).unwrap();
+        assert_eq!(plan.entries.len(), 1, "only the photo is planned");
+        assert_eq!(plan.companions, 0);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].source, src.join("DSC_0001.XMP"));
+        assert!(
+            plan.skipped[0].reason.contains("could not read companion"),
+            "{}",
+            plan.skipped[0].reason
+        );
+        assert!(
+            plan.entries[0].fingerprint.is_none(),
+            "no fingerprint: the photo must stay out of the ledger"
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ use apature_metadata::{iptc, xmp, Iptc};
 use rayon::prelude::*;
 
 use crate::copy::{copy_verified, is_optional_step_unsupported, IngestError, SyncQuality};
-use crate::plan::{civil_from_days, facts_for, PlanError, Skip};
+use crate::plan::{civil_from_days, facts_for, stat_companion, CompanionStat, PlanError, Skip};
 use crate::template::{expand, sanitize_component, Facts};
 
 /// What to do when a file of that name is already at the destination.
@@ -188,6 +188,14 @@ fn with_ext(stem: &str, ext: &str) -> String {
 
 /// Plan copying `items` (in the order given; `{seqn}` follows it).
 pub fn plan_copy(items: &[&PhotoItem], opts: &CopyOptions) -> Result<CopyPlan, PlanError> {
+    plan_copy_with(items, opts, &stat_companion)
+}
+
+fn plan_copy_with(
+    items: &[&PhotoItem],
+    opts: &CopyOptions,
+    stat: &dyn Fn(&Path) -> CompanionStat,
+) -> Result<CopyPlan, PlanError> {
     let mut plan = CopyPlan::default();
     // Every original, so a copy can never replace (or be) one of them.
     let originals: BTreeSet<PathBuf> = items
@@ -266,20 +274,18 @@ pub fn plan_copy(items: &[&PhotoItem], opts: &CopyOptions) -> Result<CopyPlan, P
         }
         if opts.sidecars {
             let sc = item.sidecar_path();
-            if sc.is_file() {
-                // A failed stat is unknown, not zero: the sidecar still
-                // copies, but its bytes stay out of the progress total.
-                let size = match fs::metadata(&sc) {
-                    Ok(m) => Some(m.len()),
-                    Err(err) => {
-                        log::warn!(
-                            "copy: cannot stat sidecar {}: {err}; its size is left out of the progress total",
-                            sc.display()
-                        );
-                        None
-                    }
-                };
-                files.push((sc, size, true));
+            match stat(&sc) {
+                CompanionStat::File(size) => files.push((sc, Some(size), true)),
+                CompanionStat::Absent => {}
+                // Absence and a failed stat are different answers: copying
+                // without the sidecar and never saying so loses it quietly.
+                CompanionStat::Failed(err) => {
+                    plan.skipped.push(Skip {
+                        source: sc,
+                        reason: format!("could not read companion: {err}"),
+                    });
+                    continue 'photos;
+                }
             }
         }
 
@@ -699,6 +705,38 @@ mod tests {
         o.sidecars = false;
         let plan = plan_copy(&refs, &o).unwrap();
         assert_eq!(names(&plan), ["game-001.NEF", "game-002.NEF"]);
+    }
+
+    #[test]
+    fn a_sidecar_that_cannot_be_statted_skips_its_photo_with_a_reason() {
+        let d = tempfile::tempdir().unwrap();
+        let items = shoot(
+            &d.path().join("src"),
+            &["DSC_0001.NEF", "DSC_0001.XMP", "DSC_0002.NEF"],
+        );
+        let refs: Vec<&PhotoItem> = items.iter().collect();
+        let o = opts(&d.path().join("out"));
+        // The sidecar exists but its stat fails: absence and failure are
+        // different answers, so the photo is skipped, never copied bare.
+        let stat = |p: &Path| {
+            // Only the existing sidecar fails; an absent one stays absent.
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
+                && std::fs::symlink_metadata(p).is_ok()
+            {
+                CompanionStat::Failed("Permission denied".into())
+            } else {
+                stat_companion(p)
+            }
+        };
+        let plan = plan_copy_with(&refs, &o, &stat).unwrap();
+        assert_eq!(names(&plan), ["DSC_0002.NEF"]);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].source, d.path().join("src/DSC_0001.XMP"));
+        assert!(
+            plan.skipped[0].reason.contains("could not read companion"),
+            "{}",
+            plan.skipped[0].reason
+        );
     }
 
     #[test]
