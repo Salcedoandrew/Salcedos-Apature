@@ -64,6 +64,9 @@ pub struct Report {
     /// Saving the ledger at the end failed; the copies themselves are fine,
     /// but "only new" will offer these files again next time.
     pub ledger_error: Option<String>,
+    /// Warnings carried from the source scan (e.g. an unreadable subfolder);
+    /// non-empty blocks [`Report::all_verified`].
+    pub scan_warnings: Vec<String>,
     /// Every per-file warning, flattened (durability of each copy).
     pub warnings: Vec<String>,
 }
@@ -78,9 +81,12 @@ impl Report {
             .filter(|o| !o.failed.is_empty())
             .count()
     }
-    /// True only when every file reached every destination.
+    /// True only when the scan completed without warnings and every planned
+    /// file reached every destination.
     pub fn all_verified(&self, plan: &Plan) -> bool {
         !self.cancelled
+            && plan.warnings.is_empty()
+            && self.scan_warnings.is_empty()
             && self.outcomes.len() == plan.entries.len()
             && self.outcomes.iter().all(|o| o.failed.is_empty())
     }
@@ -97,7 +103,10 @@ pub fn run(
     mut on_event: impl FnMut(Event),
 ) -> Report {
     let t0 = Instant::now();
-    let mut report = Report::default();
+    let mut report = Report {
+        scan_warnings: plan.warnings.clone(),
+        ..Default::default()
+    };
     let mut verified_per_item: BTreeMap<usize, usize> = BTreeMap::new();
     for (index, e) in plan.entries.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -370,5 +379,54 @@ mod tests {
         .unwrap();
         let r2 = run(&plan2, &mut Ledger::in_memory(), &cancel, |_| {});
         assert!(r2.cancelled && r2.outcomes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subfolder_produces_warnings_and_blocks_all_verified() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("CARD");
+        let sub = src.join("locked");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(src.join("A.JPG"), b"aaaa").unwrap();
+        fs::write(sub.join("B.JPG"), b"bbbb").unwrap();
+
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::read_dir(&sub).is_err();
+        let opts = Options {
+            source: src.clone(),
+            include_subfolders: true,
+            primary: t.path().join("P"),
+            folder_template: String::new(),
+            only_new: false,
+            ..Default::default()
+        };
+        let plan_res = build_plan(&opts, &Ledger::in_memory());
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        if !denied {
+            eprintln!(
+                "skipping unreadable_subfolder_produces_warnings_and_blocks_all_verified: \
+                 permission bits do not deny this user (elevated privileges?)"
+            );
+            return;
+        }
+
+        let plan = plan_res.unwrap();
+        assert!(!plan.warnings.is_empty(), "plan must carry scan warnings");
+        assert_eq!(plan.entries.len(), 1, "readable photo is still planned");
+        let mut ledger = Ledger::in_memory();
+        let report = run(&plan, &mut ledger, &AtomicBool::new(false), |_| {});
+        assert_eq!(report.files_ok(), 1);
+        assert_eq!(report.files_failed(), 0);
+        assert!(
+            !report.scan_warnings.is_empty(),
+            "report must carry scan warnings"
+        );
+        assert!(
+            !report.all_verified(&plan),
+            "scan warning must block all_verified even when all planned files copied"
+        );
     }
 }

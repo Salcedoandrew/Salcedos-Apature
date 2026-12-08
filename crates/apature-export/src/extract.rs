@@ -732,7 +732,9 @@ mod tests {
     }
 
     fn shoot(dir: &Path) -> Vec<PhotoItem> {
-        apature_core::scan(dir, &apature_core::ScanOptions::default()).unwrap()
+        apature_core::scan(dir, &apature_core::ScanOptions::default())
+            .unwrap()
+            .items
     }
 
     fn run(items: &[PhotoItem], dest: Option<&Path>, opts: &ExtractOptions) -> ExtractOutcome {

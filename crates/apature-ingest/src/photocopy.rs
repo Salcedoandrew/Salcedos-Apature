@@ -639,7 +639,9 @@ mod tests {
         for f in files {
             fs::write(dir.join(f), format!("bytes of {f}")).unwrap();
         }
-        apature_core::scan(dir, &apature_core::ScanOptions::default()).unwrap()
+        apature_core::scan(dir, &apature_core::ScanOptions::default())
+            .unwrap()
+            .items
     }
 
     fn opts(dest: &Path) -> CopyOptions {
@@ -781,7 +783,9 @@ mod tests {
                 .set_times(FileTimes::new().set_modified(old).set_accessed(old))
                 .unwrap();
         }
-        let items = apature_core::scan(&src, &apature_core::ScanOptions::default()).unwrap();
+        let items = apature_core::scan(&src, &apature_core::ScanOptions::default())
+            .unwrap()
+            .items;
         let before = fs::metadata(src.join("A.NEF")).unwrap();
         let refs: Vec<&PhotoItem> = items.iter().collect();
         let mut o = opts(&d.path().join("out"));

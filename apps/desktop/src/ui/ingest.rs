@@ -321,6 +321,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
                     if plan.collisions.len() > 8 {
                         ui.label(RichText::new(format!("… and {} more collisions", plan.collisions.len() - 8)).size(10.5).color(t.reject));
                     }
+                    for w in plan.warnings.iter().take(8) {
+                        ui.label(RichText::new(format!("⚠ {w}")).monospace().size(10.5).color(t.star));
+                    }
+                    if plan.warnings.len() > 8 {
+                        ui.label(RichText::new(format!("… and {} more scan warnings", plan.warnings.len() - 8)).size(10.5).color(t.star));
+                    }
                     ui.add_space(S2);
                     ui.horizontal(|ui| {
                         let can = plan.can_run() && !running;
@@ -388,19 +394,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
                 ui.label(RichText::new(line).size(12.0).color(t.text2));
                 if let Some(rep) = &r.done {
                     let ok = rep.all_verified(plan);
-                    let msg = if rep.cancelled {
-                        format!("Cancelled after {} files.", rep.outcomes.len())
-                    } else if ok {
-                        format!(
-                            "Every file verified at every destination · {} in {:.0} s · {:.0} MB/s",
-                            human_bytes(rep.bytes_copied),
-                            rep.elapsed_secs,
-                            rep.bytes_copied as f64 / rep.elapsed_secs.max(0.001) / 1e6
-                        )
+                    let msg = completion_summary(rep, plan);
+                    let color = if ok {
+                        t.text
+                    } else if rep.files_failed() == 0 && !rep.scan_warnings.is_empty() {
+                        t.star
                     } else {
-                        format!("{} file{} failed. The card has not been changed; fix the destination and ingest again (only new photos will copy).", rep.files_failed(), if rep.files_failed() == 1 { "" } else { "s" })
+                        t.reject
                     };
-                    ui.label(RichText::new(msg).size(13.0).color(if ok { t.text } else { t.reject }));
+                    ui.label(RichText::new(msg).size(13.0).color(color));
+                    for w in rep.scan_warnings.iter().take(8) {
+                        ui.label(RichText::new(format!("⚠ {w}")).monospace().size(10.5).color(t.star));
+                    }
+                    if rep.scan_warnings.len() > 8 {
+                        ui.label(RichText::new(format!("… and {} more scan warnings", rep.scan_warnings.len() - 8)).size(10.5).color(t.star));
+                    }
                     if let Some((files, failed)) = r.pad {
                         ui.label(RichText::new(format!("assignment pad applied → {files} files{}", if failed > 0 { format!(", {failed} failed") } else { String::new() })).size(11.0).color(t.text2));
                     }
@@ -449,5 +457,64 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
     }
     for c in cmds {
         app.dispatch(ui.ctx(), c);
+    }
+}
+
+pub(crate) fn completion_summary(
+    rep: &apature_ingest::Report,
+    plan: &apature_ingest::Plan,
+) -> String {
+    if rep.cancelled {
+        format!("Cancelled after {} files.", rep.outcomes.len())
+    } else if rep.all_verified(plan) {
+        format!(
+            "Every file verified at every destination · {} in {:.0} s · {:.0} MB/s",
+            human_bytes(rep.bytes_copied),
+            rep.elapsed_secs,
+            rep.bytes_copied as f64 / rep.elapsed_secs.max(0.001) / 1e6
+        )
+    } else if rep.files_failed() == 0 && !rep.scan_warnings.is_empty() {
+        format!(
+            "Copied {} file{}, but the source scan was incomplete ({} warning{} — some folders could not be read).",
+            rep.files_ok(),
+            if rep.files_ok() == 1 { "" } else { "s" },
+            rep.scan_warnings.len(),
+            if rep.scan_warnings.len() == 1 { "" } else { "s" },
+        )
+    } else {
+        format!(
+            "{} file{} failed. The card has not been changed; fix the destination and ingest again (only new photos will copy).",
+            rep.files_failed(),
+            if rep.files_failed() == 1 { "" } else { "s" }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::completion_summary;
+    use apature_ingest::{FileOutcome, Plan, Report};
+    use std::path::PathBuf;
+
+    #[test]
+    fn scan_warnings_block_all_verified_and_surface_in_completion_summary() {
+        let plan = Plan {
+            warnings: vec!["cannot read /card/locked: Permission denied".into()],
+            ..Default::default()
+        };
+        let rep = Report {
+            outcomes: vec![FileOutcome {
+                source: PathBuf::from("/card/A.JPG"),
+                verified: vec![PathBuf::from("/dest/A.JPG")],
+                failed: Vec::new(),
+                warnings: Vec::new(),
+            }],
+            scan_warnings: plan.warnings.clone(),
+            ..Default::default()
+        };
+        assert!(!rep.all_verified(&plan));
+        let summary = completion_summary(&rep, &plan);
+        assert!(summary.contains("incomplete"), "{summary}");
+        assert!(summary.contains("1 warning"), "{summary}");
     }
 }

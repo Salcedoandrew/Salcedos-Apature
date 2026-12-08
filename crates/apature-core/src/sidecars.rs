@@ -65,6 +65,12 @@ pub fn note_dir(dir: &Path, names: &[String]) {
     write().insert(dir.to_path_buf(), listing);
 }
 
+/// Drop any cached listing for `dir`, e.g. when a scan failed partway
+/// through and cannot vouch for its sidecars.
+pub fn forget_dir(dir: &Path) {
+    write().remove(dir);
+}
+
 /// Record the sidecar just written at `path`, so lookups return that spelling
 /// and the item counts as having a sidecar without a rescan.
 pub fn note_written(path: &Path) {

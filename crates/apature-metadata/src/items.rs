@@ -253,7 +253,9 @@ mod tests {
         fs::write(dir.path().join("DSC_0001.NEF"), b"not a real nef").unwrap();
         fs::write(dir.path().join("DSC_0001.JPG"), jpeg_skeleton()).unwrap();
         fs::write(dir.path().join("DSC_0002.JPG"), jpeg_skeleton()).unwrap();
-        let items = apature_core::scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = apature_core::scan(dir.path(), &ScanOptions::default())
+            .unwrap()
+            .items;
         let scheme = ColorClassScheme::default();
         let marks = Marks {
             rating: Rating(3),
@@ -342,7 +344,9 @@ mod tests {
         age(&jpg);
         age(&pair_jpg);
         let before = (snapshot(&jpg), snapshot(&pair_jpg));
-        let items = apature_core::scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = apature_core::scan(dir.path(), &ScanOptions::default())
+            .unwrap()
+            .items;
         let scheme = ColorClassScheme::default();
         let marks = Marks {
             rating: Rating(4),
@@ -377,7 +381,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let jpg = dir.path().join("IMG_1.jpg");
         fs::write(&jpg, jpeg_skeleton()).unwrap();
-        let items = apature_core::scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = apature_core::scan(dir.path(), &ScanOptions::default())
+            .unwrap()
+            .items;
         let scheme = ColorClassScheme::default();
         // Marks an earlier version embedded: they still show.
         jpeg_xmp::write_marks(
@@ -414,7 +420,9 @@ mod tests {
         // `jpeg_xmp::keep_dates`), so sample it only where it can be checked.
         #[cfg(target_os = "macos")]
         let created = fs::metadata(&jpg).unwrap().created().ok();
-        let items = apature_core::scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = apature_core::scan(dir.path(), &ScanOptions::default())
+            .unwrap()
+            .items;
         let scheme = ColorClassScheme::default();
         let marks = Marks {
             rating: Rating(3),
@@ -455,7 +463,9 @@ mod tests {
             jpeg_xmp::write_with(p, |t| iptc::apply(t, &old), |_| true).unwrap();
         }
         let before = (fs::read(&jpg).unwrap(), fs::read(&pair).unwrap());
-        let items = apature_core::scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = apature_core::scan(dir.path(), &ScanOptions::default())
+            .unwrap()
+            .items;
         assert_eq!(items.len(), 2);
         for it in &items {
             assert_eq!(read_iptc(it).description.as_deref(), Some("Old caption"));
@@ -472,7 +482,9 @@ mod tests {
             write_iptc(it, &clear, JpegMarks::Sidecar).unwrap();
         }
         // Reopen the folder: still cleared, untouched fields still embedded.
-        let items = apature_core::scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = apature_core::scan(dir.path(), &ScanOptions::default())
+            .unwrap()
+            .items;
         for it in &items {
             let back = read_iptc(it);
             assert_eq!(back.description, None, "{}", it.display_name());
@@ -507,7 +519,9 @@ mod tests {
             },
         )
         .unwrap();
-        let items = apature_core::scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = apature_core::scan(dir.path(), &ScanOptions::default())
+            .unwrap()
+            .items;
         let scheme = ColorClassScheme::default();
         let marks = Marks {
             rating: Rating(5),
@@ -527,7 +541,9 @@ mod tests {
     fn our_own_write_registers_the_sidecar_without_a_rescan() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("DSC_0009.NEF"), b"nef").unwrap();
-        let items = apature_core::scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = apature_core::scan(dir.path(), &ScanOptions::default())
+            .unwrap()
+            .items;
         let scheme = ColorClassScheme::default();
         assert!(!items[0].has_sidecar());
         let marks = Marks {

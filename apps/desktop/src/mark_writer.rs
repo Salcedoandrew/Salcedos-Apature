@@ -454,7 +454,9 @@ mod tests {
         for n in names {
             std::fs::write(d.join(n), b"not really a raw").unwrap();
         }
-        apature_core::folder::scan(d, &Default::default()).unwrap()
+        apature_core::folder::scan(d, &Default::default())
+            .unwrap()
+            .items
     }
 
     fn stars(m: u8) -> Marks {

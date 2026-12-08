@@ -603,7 +603,11 @@ fn live_scan(
     if !src.is_dir() {
         return None;
     }
-    let items = apature_core::scan(src, &apature_core::ScanOptions { recursive }).ok()?;
+    let scan = apature_core::scan(src, &apature_core::ScanOptions { recursive }).ok()?;
+    for w in &scan.warnings {
+        log::warn!("live ingest scan: {w}");
+    }
+    let items = scan.items;
     let mut ready: Vec<PathBuf> = Vec::new();
     for it in &items {
         for v in it.variants() {
@@ -2524,21 +2528,37 @@ impl App {
                     }
                     let open_after = ok && self.prefs.open_after_ingest && !self.ingest.apply_pad;
                     if let Some(r) = self.ingest.running.as_mut() {
+                        let scan_warns = rep.scan_warnings.len();
+                        let files_failed = rep.files_failed();
                         self.status = if ok {
                             format!("Ingest complete: {} files verified", rep.files_ok())
+                        } else if scan_warns > 0 && files_failed == 0 {
+                            format!(
+                                "Ingest incomplete: {} files copied, {scan_warns} scan warning(s)",
+                                rep.files_ok()
+                            )
                         } else {
-                            format!("Ingest finished with {} failed file(s)", rep.files_failed())
+                            format!("Ingest finished with {files_failed} failed file(s)")
+                        };
+                        for w in &rep.scan_warnings {
+                            log::warn!("ingest scan warning: {w}");
+                        }
+                        let toast_msg = if scan_warns > 0 {
+                            format!("{}\n{}", self.status, rep.scan_warnings.join("\n"))
+                        } else {
+                            self.status.clone()
                         };
                         r.done = Some(rep);
                         r.done_since = Some(Instant::now());
-                        let msg = self.status.clone();
                         self.toast(
                             if ok {
                                 ui::toasts::Kind::Info
+                            } else if scan_warns > 0 && files_failed == 0 {
+                                ui::toasts::Kind::Warn
                             } else {
                                 ui::toasts::Kind::Error
                             },
-                            msg,
+                            toast_msg,
                         );
                     }
                     if open_after {
@@ -2575,6 +2595,9 @@ impl App {
                                     rep.elapsed_secs,
                                     rep.cancelled
                                 );
+                                for w in &rep.scan_warnings {
+                                    eprintln!("ingest-run: scan warning: {w}");
+                                }
                                 for (i, e) in r.errors.iter().enumerate() {
                                     if let Some(e) = e {
                                         eprintln!("ingest-run: file {i} failed: {e}");
@@ -3371,7 +3394,9 @@ impl App {
                 recursive: self.prefs.scan_subfolders,
             },
         ) {
-            Ok(mut items) => {
+            Ok(scan) => {
+                let mut items = scan.items;
+                let scan_warnings = scan.warnings;
                 // The listing shows image files only. HEIC is still scanned
                 // (ingest copies it), but this decoder has no HEIC path, so
                 // its cells are not listed.
@@ -3447,7 +3472,21 @@ impl App {
                     scan_ms: t0.elapsed().as_secs_f32() * 1000.0,
                     ..Default::default()
                 };
-                self.status = String::new();
+                self.status = if scan_warnings.is_empty() {
+                    String::new()
+                } else {
+                    for w in &scan_warnings {
+                        log::warn!("folder scan warning: {w}");
+                    }
+                    let msg = format!(
+                        "Folder scan incomplete ({} warning{}): {}",
+                        scan_warnings.len(),
+                        if scan_warnings.len() == 1 { "" } else { "s" },
+                        scan_warnings.join("; ")
+                    );
+                    self.toast(ui::toasts::Kind::Warn, msg.clone());
+                    msg
+                };
                 self.prefs.note_recent(dir);
                 self.prefs_dirty = true;
                 self.refresh_volumes();
@@ -5156,13 +5195,16 @@ impl App {
                     } else {
                         1
                     };
-                    if let Ok(items) = apature_core::scan(
+                    if let Ok(scan) = apature_core::scan(
                         &src,
                         &apature_core::ScanOptions {
                             recursive: depth > 1,
                         },
                     ) {
-                        for it in &items {
+                        for w in &scan.warnings {
+                            log::warn!("live ingest initial scan: {w}");
+                        }
+                        for it in &scan.items {
                             for v in it.variants() {
                                 self.ingest.live.handed.insert(v.path.clone());
                             }

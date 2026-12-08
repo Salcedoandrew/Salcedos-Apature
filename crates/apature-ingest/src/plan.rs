@@ -114,6 +114,10 @@ pub struct Plan {
     pub entries: Vec<Entry>,
     pub skipped: Vec<Skip>,
     pub collisions: Vec<Collision>,
+    /// Warnings emitted while scanning the source (e.g. an unreadable
+    /// subfolder). Non-empty means the scan is incomplete and
+    /// `Report::all_verified` must return `false`.
+    pub warnings: Vec<String>,
     /// Files that got a `-N` suffix because the name was taken.
     pub suffixed: usize,
     /// Voice memos and sidecars planned alongside the photos.
@@ -426,13 +430,17 @@ pub fn build_plan(opts: &Options, ledger: &Ledger) -> Result<Plan, PlanError> {
             return Err(PlanError::Nested);
         }
     }
-    let items = apature_core::scan(
+    let scan = apature_core::scan(
         &opts.source,
         &ScanOptions {
             recursive: opts.include_subfolders,
         },
     )?;
-    let mut plan = Plan::default();
+    let items = scan.items;
+    let mut plan = Plan {
+        warnings: scan.warnings,
+        ..Default::default()
+    };
     let mut seen_dest: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut seq = opts.seq_start;
     let mut item_count = 0usize;
