@@ -729,15 +729,35 @@ fn rgb_in_ifd(tiff: &Tiff, ifd: &Ifd, name: &str) -> Option<RgbThumbnail> {
     if offs.len() != lens.len() || offs.is_empty() {
         return None;
     }
+    // A strip plan can repeat one range many times or claim far more bytes
+    // than the frame needs; extending `out` for every strip would let a
+    // small file buy gigabytes of allocation. Stop as soon as the picture
+    // is complete, and refuse a plan whose declared total exceeds what one
+    // picture needs (plus slack for padded strips) instead of allocating it.
+    const SLACK: usize = 4096;
+    let ceiling = need.saturating_add(SLACK);
+    // Check the whole plan before copying: a plan that declares far more
+    // bytes than one frame needs is refused even when an early strip would
+    // complete the picture and hide the rest.
+    let declared = lens
+        .iter()
+        .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))?;
+    if declared > ceiling {
+        return None;
+    }
     let mut out = Vec::with_capacity(need);
     for (o, l) in offs.into_iter().zip(lens) {
         let (o, l) = (o as usize, l as usize);
-        out.extend_from_slice(tiff.data().get(o..o.checked_add(l)?)?);
+        let strip = tiff.data().get(o..o.checked_add(l)?)?;
+        let take = strip.len().min(need - out.len());
+        out.extend_from_slice(&strip[..take]);
+        if out.len() >= need {
+            break;
+        }
     }
     if out.len() < need {
         return None;
     }
-    out.truncate(need);
     Some(RgbThumbnail {
         width: w as u32,
         height: h as u32,
@@ -958,5 +978,56 @@ mod tests {
         assert!(find_embedded_jpegs(&data).is_empty());
         let t = rgb_thumbnail(&data).unwrap();
         assert_eq!((t.width, t.height, t.data), (4, 3, pixels));
+    }
+
+    /// A little-endian TIFF whose IFD0 is an uncompressed RGB image of
+    /// `w`×`h` with `strips` strip offsets, each `strip_len` bytes long and
+    /// all pointing at the same payload bytes.
+    fn rgb_with_repeated_strips(w: u16, h: u16, strips: u32, strip_len: u32) -> Vec<u8> {
+        let payload_off = 8 + 2 + 9 * 12 + 4;
+        let offs_at = payload_off as u32;
+        let lens_at = offs_at + strips * 4;
+        let pixels_at = lens_at + strips * 4;
+        let mut payload = Vec::new();
+        for _ in 0..strips {
+            payload.extend_from_slice(&pixels_at.to_le_bytes());
+        }
+        for _ in 0..strips {
+            payload.extend_from_slice(&strip_len.to_le_bytes());
+        }
+        payload.resize(payload.len() + strip_len as usize, 0xAB);
+        let short = |v: u16| [v as u8, (v >> 8) as u8, 0, 0];
+        build_le(
+            &[
+                (tag::IMAGE_WIDTH, 3, 1, short(w)),
+                (tag::IMAGE_LENGTH, 3, 1, short(h)),
+                (0x0102, 3, 1, short(8)),
+                (tag::COMPRESSION, 3, 1, short(1)),
+                (0x0106, 3, 1, short(2)),
+                (0x0115, 3, 1, short(3)),
+                (0x011C, 3, 1, short(1)),
+                (tag::STRIP_OFFSETS, 4, strips, offs_at.to_le_bytes()),
+                (tag::STRIP_BYTE_COUNTS, 4, strips, lens_at.to_le_bytes()),
+            ],
+            &payload,
+            payload_off,
+        )
+    }
+
+    #[test]
+    fn repeated_strip_ranges_cannot_amplify_the_thumbnail() {
+        // 4×3 RGB needs 36 bytes. 600 strips of 8 bytes declare 4800, more
+        // than the picture plus slack: refused rather than accumulated.
+        let data = rgb_with_repeated_strips(4, 3, 600, 8);
+        assert!(rgb_thumbnail(&data).is_none());
+        // A plan that covers the picture exactly is accepted...
+        let ok = rgb_thumbnail(&rgb_with_repeated_strips(4, 3, 5, 8)).unwrap();
+        assert_eq!((ok.width, ok.height), (4, 3));
+        assert_eq!(ok.data.len(), 36);
+        // ...and one whose total stays under the ceiling but repeats far
+        // more than the picture needs stops at `need`: 100 x 40 = 4000
+        // declared bytes, 36 copied, instead of 4000 accumulated.
+        let wide = rgb_thumbnail(&rgb_with_repeated_strips(4, 3, 100, 40)).unwrap();
+        assert_eq!(wide.data.len(), 36);
     }
 }

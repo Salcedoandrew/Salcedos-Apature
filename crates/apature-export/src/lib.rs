@@ -196,6 +196,8 @@ pub enum ExportError {
     Tiff(PathBuf, tiff::TiffError),
     #[error("{0} exists; export does not overwrite")]
     Exists(PathBuf),
+    #[error("{0}: export would overwrite the photo or its sidecar")]
+    SelfOverwrite(PathBuf),
     #[error("{0}: {1}")]
     Io(PathBuf, std::io::Error),
     #[error("decode {0}: {1}")]
@@ -268,6 +270,82 @@ fn publish(tmp: &Path, out: &Path, overwrite: bool) -> Result<(), ExportError> {
         }
     }
     let _ = std::fs::remove_file(tmp);
+    Ok(())
+}
+
+/// Normalize `.` and `..` components without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => {
+                out.push(comp);
+            }
+        }
+    }
+    out
+}
+
+/// Canonicalize `p` for path-equality checks. When `p` does not exist yet
+/// (e.g., an output folder not created yet, or an absent sidecar), resolve the
+/// deepest existing ancestor with `fs::canonicalize` and append the normalized
+/// remaining segments so symlinks and `.`/`..` still compare equal.
+fn canonical_for_compare(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let normalized = lexical_normalize(&abs);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            let mut out = c;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    normalized
+}
+
+/// Refuse an export whose destination canonicalizes to the source photo, any
+/// of its variants, or its XMP sidecar, regardless of `settings.overwrite`.
+fn refuse_self_overwrite(item: &PhotoItem, out: &Path) -> Result<(), ExportError> {
+    let out_canon = canonical_for_compare(out);
+    let protected = item
+        .variants()
+        .map(|v| v.path.clone())
+        .chain(std::iter::once(item.sidecar_path()));
+    for p in protected {
+        if canonical_for_compare(&p) == out_canon {
+            return Err(ExportError::SelfOverwrite(out.to_path_buf()));
+        }
+    }
     Ok(())
 }
 
@@ -363,6 +441,7 @@ fn export_raster(
     out: &Path,
     t0: std::time::Instant,
 ) -> Result<Outcome, ExportError> {
+    refuse_self_overwrite(item, out)?;
     let src_path = item.primary.path.clone();
     let data = std::fs::read(&src_path).map_err(|e| ExportError::Io(src_path.clone(), e))?;
     let summary = exif::from_bytes(&data).unwrap_or_default();
@@ -858,6 +937,7 @@ pub fn export(
     out: &Path,
 ) -> Result<Outcome, ExportError> {
     let t0 = std::time::Instant::now();
+    refuse_self_overwrite(item, out)?;
     if out.exists() && !settings.overwrite {
         return Err(ExportError::Exists(out.to_path_buf()));
     }
@@ -978,24 +1058,40 @@ pub fn export(
                 .find(|s| is_exif_segment(&data, s))
                 .map(|s| s.payload(&data)[6..].to_vec())
         };
+        let minimal = || {
+            exif_write::minimal(
+                &summary,
+                width,
+                height,
+                iptc.creator
+                    .as_ref()
+                    .and_then(|c| c.first())
+                    .map(String::as_str),
+                iptc.copyright.as_deref(),
+            )
+        };
         match copied {
             Some(mut block) => {
-                exif_write::patch_for_export(&mut block, width, height);
-                segs.push(app1(b"Exif\0\0", &block)?);
-                exif_source = ExifSource::Copied;
+                // The pixels below are upright, so the copied block must be
+                // reset to Orientation 1. If it can't be patched (an
+                // Orientation stored as a type we can't rewrite, or a block
+                // that no longer parses), do not ship it unchanged: viewers
+                // would turn the already-turned image again. Build the
+                // clean block instead and say why.
+                if exif_write::patch_for_export(&mut block, width, height) {
+                    segs.push(app1(b"Exif\0\0", &block)?);
+                    exif_source = ExifSource::Copied;
+                } else {
+                    log::warn!(
+                        "{}: copied EXIF could not be patched for the export; writing a minimal block instead",
+                        src_path.display()
+                    );
+                    segs.push(app1(b"Exif\0\0", &minimal())?);
+                    exif_source = ExifSource::Minimal;
+                }
             }
             None => {
-                let block = exif_write::minimal(
-                    &summary,
-                    width,
-                    height,
-                    iptc.creator
-                        .as_ref()
-                        .and_then(|c| c.first())
-                        .map(String::as_str),
-                    iptc.copyright.as_deref(),
-                );
-                segs.push(app1(b"Exif\0\0", &block)?);
+                segs.push(app1(b"Exif\0\0", &minimal())?);
                 exif_source = ExifSource::Minimal;
             }
         }
@@ -1104,6 +1200,39 @@ mod tests {
         let mut item = item_for(path);
         item.primary.kind = kind;
         item
+    }
+
+    #[test]
+    fn a_copied_exif_block_that_cannot_be_patched_falls_back_to_minimal() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("DSC_0002.jpg");
+        half_and_half(&src);
+        // Give the source an EXIF block whose Orientation is a SLONG, a type
+        // the patcher cannot safely rewrite. The old code ignored the false
+        // result and shipped the block unchanged, so the upright export still
+        // said "turn 6" and viewers turned it a second time.
+        let mut block = exif_write::orientation_only(6);
+        block[12..14].copy_from_slice(&9u16.to_le_bytes());
+        assert_eq!(exif::from_bytes(&block).unwrap().orientation, 6);
+        let bytes = std::fs::read(&src).unwrap();
+        let seg = app1(b"Exif\0\0", &block).unwrap();
+        std::fs::write(&src, splice_after_app0(&bytes, &[seg])).unwrap();
+
+        let item = item_for(&src);
+        let out = dir.path().join("out").join("DSC_0002.jpg");
+        let o = export(&item, &Iptc::default(), &Settings::default(), &out).unwrap();
+        assert_eq!(
+            o.exif,
+            ExifSource::Minimal,
+            "an unpatchable copied block must not be used"
+        );
+        let got = std::fs::read(&out).unwrap();
+        assert_eq!(
+            exif::from_bytes(&got).unwrap().orientation,
+            1,
+            "the exported pixels are upright, so the tag must say so"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1720,5 +1849,135 @@ mod tests {
             .find_tag(tiff::tags::Tag::Software)
             .unwrap();
         assert!(software.is_some(), "the EXIF directory is readable");
+    }
+
+    #[test]
+    fn self_overwrite_is_refused_for_source_variants_and_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("DSC_0001.jpg");
+        half_and_half(&src);
+        let original = std::fs::read(&src).unwrap();
+
+        let raw = dir.path().join("DSC_0001.NEF");
+        std::fs::write(&raw, b"raw-bytes").unwrap();
+
+        let mut item = PhotoItem {
+            id: 0,
+            stem: "DSC_0001".into(),
+            primary: Variant {
+                path: raw.clone(),
+                kind: Kind::Raw,
+                size: Some(9),
+                modified: None,
+            },
+            secondary: vec![Variant {
+                path: src.clone(),
+                kind: Kind::Jpeg,
+                size: Some(original.len() as u64),
+                modified: None,
+            }],
+        };
+        let sidecar = item.sidecar_path();
+        std::fs::write(&sidecar, b"<xmp/>").unwrap();
+
+        for overwrite in [false, true] {
+            let settings = Settings {
+                overwrite,
+                ..Default::default()
+            };
+            // Primary (RAW), secondary variant (JPEG), and sidecar are all refused.
+            assert!(matches!(
+                export(&item, &Iptc::default(), &settings, &raw),
+                Err(ExportError::SelfOverwrite(_))
+            ));
+            assert!(matches!(
+                export(&item, &Iptc::default(), &settings, &src),
+                Err(ExportError::SelfOverwrite(_))
+            ));
+            assert!(matches!(
+                export(&item, &Iptc::default(), &settings, &sidecar),
+                Err(ExportError::SelfOverwrite(_))
+            ));
+        }
+
+        // Canonical-equivalent path via a non-existent subdir + `..` is refused too.
+        let dotdot = dir.path().join("nope").join("..").join("DSC_0001.jpg");
+        assert!(matches!(
+            export(
+                &item,
+                &Iptc::default(),
+                &Settings {
+                    overwrite: true,
+                    ..Default::default()
+                },
+                &dotdot,
+            ),
+            Err(ExportError::SelfOverwrite(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("alias.jpg");
+            std::os::unix::fs::symlink(&src, &link).unwrap();
+            assert!(matches!(
+                export(
+                    &item,
+                    &Iptc::default(),
+                    &Settings {
+                        overwrite: true,
+                        ..Default::default()
+                    },
+                    &link,
+                ),
+                Err(ExportError::SelfOverwrite(_))
+            ));
+        }
+
+        // Plain single-JPEG item onto itself is refused, and bytes are untouched.
+        item = item_for(&src);
+        assert!(matches!(
+            export(
+                &item,
+                &Iptc::default(),
+                &Settings {
+                    overwrite: true,
+                    ..Default::default()
+                },
+                &src,
+            ),
+            Err(ExportError::SelfOverwrite(_))
+        ));
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+        assert_eq!(std::fs::read(&raw).unwrap(), b"raw-bytes");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"<xmp/>");
+
+        // Raster (PNG) export onto itself is refused both via export() and export_raster().
+        let png = dir.path().join("shot.png");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+            .save(&png)
+            .unwrap();
+        let png_bytes = std::fs::read(&png).unwrap();
+        let png_item = item_of_kind(&png, Kind::Png);
+        let overwrite_settings = Settings {
+            long_side: 0,
+            overwrite: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            export(&png_item, &Iptc::default(), &overwrite_settings, &png),
+            Err(ExportError::SelfOverwrite(_))
+        ));
+        assert!(matches!(
+            export_raster(
+                &png_item,
+                &Iptc::default(),
+                &overwrite_settings,
+                RasterFormat::Png,
+                &png,
+                std::time::Instant::now(),
+            ),
+            Err(ExportError::SelfOverwrite(_))
+        ));
+        assert_eq!(std::fs::read(&png).unwrap(), png_bytes);
     }
 }

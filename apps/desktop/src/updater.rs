@@ -593,7 +593,7 @@ mod tests {
         eprintln!("as 0.1.0-test.159: {up:?}");
         assert!(up
             .as_ref()
-            .map_or(true, |u| is_newer(&u.version, "0.1.0-test.159")));
+            .is_none_or(|u| is_newer(&u.version, "0.1.0-test.159")));
         let old = check("0.1.0-test.100", false)
             .expect("check")
             .expect("offer");

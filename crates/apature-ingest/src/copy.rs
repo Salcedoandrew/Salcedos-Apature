@@ -155,13 +155,17 @@ fn copy_impl_with(
                 .map_err(|e| IngestError::io("write the copy", &tmp, e))?;
             total += n as u64;
         }
-        let sync = sync_durable(&output, &tmp, flush)?;
+        let written_sync = sync_durable(&output, &tmp, flush)?;
         drop(output);
         let src_hash = hex(&hasher.finalize());
         if verify {
             check_copy(&tmp, src, &src_hash)?;
         }
-        let published = publish(&tmp, dst, link, flush)?;
+        let (published, publish_sync) = publish(&tmp, dst, link, flush)?;
+        // Whichever step was weaker decides what the caller is told: a
+        // destination that fell back to `fsync(2)` is a degraded copy even
+        // when the temp file reached the media.
+        let sync = weaker(written_sync, publish_sync);
         Ok(CopyReport {
             source: src.to_path_buf(),
             destination: dst.to_path_buf(),
@@ -186,11 +190,16 @@ fn copy_impl_with(
 /// A filesystem that cannot link at all (exFAT) falls back to an exclusive
 /// copy of the same verified bytes. Nothing else is retried: a permission
 /// error or a full disk is reported as the failure it is.
-fn publish(tmp: &Path, dst: &Path, link: Linker, flush: Flusher) -> Result<Publish, IngestError> {
+fn publish(
+    tmp: &Path,
+    dst: &Path,
+    link: Linker,
+    flush: Flusher,
+) -> Result<(Publish, SyncQuality), IngestError> {
     match link(tmp, dst) {
         Ok(()) => {
             let _ = fs::remove_file(tmp);
-            Ok(Publish::HardLink)
+            Ok((Publish::HardLink, SyncQuality::Full))
         }
         Err(e) => {
             // A link fails when the name is taken; a dangling symlink at the
@@ -201,9 +210,19 @@ fn publish(tmp: &Path, dst: &Path, link: Linker, flush: Flusher) -> Result<Publi
             if !is_unsupported(&e) {
                 return Err(IngestError::io("link the copy into place", dst, e));
             }
-            publish_exclusive(tmp, dst, flush)?;
-            Ok(Publish::ExclusiveCopy)
+            let sync = publish_exclusive(tmp, dst, flush)?;
+            Ok((Publish::ExclusiveCopy, sync))
         }
+    }
+}
+
+/// The weaker of two flush qualities: a copy is only as durable as its
+/// least durable step.
+fn weaker(a: SyncQuality, b: SyncQuality) -> SyncQuality {
+    if a == SyncQuality::Full && b == SyncQuality::Full {
+        SyncQuality::Full
+    } else {
+        SyncQuality::Fallback
     }
 }
 
@@ -217,7 +236,7 @@ fn publish(tmp: &Path, dst: &Path, link: Linker, flush: Flusher) -> Result<Publi
 /// odd enough to refuse `link(2)` is not one to trust with a single pass,
 /// and a copy that does not read back identical is removed rather than
 /// published.
-fn publish_exclusive(tmp: &Path, dst: &Path, flush: Flusher) -> Result<(), IngestError> {
+fn publish_exclusive(tmp: &Path, dst: &Path, flush: Flusher) -> Result<SyncQuality, IngestError> {
     let mut output = match OpenOptions::new().write(true).create_new(true).open(dst) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -248,7 +267,9 @@ fn publish_exclusive(tmp: &Path, dst: &Path, flush: Flusher) -> Result<(), Inges
                 .write_all(&buf[..n])
                 .map_err(|e| IngestError::io("write the destination", dst, e))?;
         }
-        sync_durable(&output, dst, flush)?;
+        // The destination's own flush counts: this copy is the published
+        // file, so its durability is what the report has to describe.
+        let sync = sync_durable(&output, dst, flush)?;
         drop(output);
         let written = hex(&hasher.finalize());
         let landed = sha256_file_ctx(dst, "read the destination back to verify it")?;
@@ -256,7 +277,7 @@ fn publish_exclusive(tmp: &Path, dst: &Path, flush: Flusher) -> Result<(), Inges
             return Err(IngestError::Mismatch(dst.to_path_buf()));
         }
         let _ = fs::remove_file(tmp);
-        Ok(())
+        Ok(sync)
     })();
     if result.is_err() {
         // The name was created by us and is not a valid copy, so it must
@@ -850,5 +871,35 @@ mod tests {
         );
         assert!(!dst.exists(), "a failed flush publishes nothing");
         assert!(src.exists(), "source must never be removed");
+    }
+
+    /// The published destination has its own flush, and its quality used to
+    /// be thrown away (`sync_durable(..)?;`) while the report still claimed
+    /// `Full` from the temp file's flush.
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_that_refuses_the_full_flush_is_reported_as_degraded() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        // The temp file flushes fully; the destination's flush is refused.
+        fn first_full_then_refused(_file: &File) -> io::Result<()> {
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("DSC_0011.CR3");
+        let data: Vec<u8> = (0..150_000).map(|i| ((i * 3 + 2) % 251) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        let dst = dir.path().join("out/DSC_0011.CR3");
+        let r = copy_impl_with(&src, &dst, true, no_links, first_full_then_refused).unwrap();
+        assert_eq!(r.published, Publish::ExclusiveCopy);
+        assert_eq!(
+            r.sync,
+            SyncQuality::Fallback,
+            "the destination's refusal must not be discarded"
+        );
+        assert_eq!(fs::read(&dst).unwrap(), data);
     }
 }

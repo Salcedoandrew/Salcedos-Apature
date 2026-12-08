@@ -438,22 +438,6 @@ impl MenuBar {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_table_key_has_a_menu_key() {
-        for layout in [ShortcutLayout::PhotoMechanic, ShortcutLayout::Classic] {
-            for (title, k) in keymap::menu_keys(layout) {
-                if let Some(k) = k {
-                    assert!(to_muda(k).is_some(), "{title}: {k:?}");
-                }
-            }
-        }
-    }
-}
-
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -555,4 +539,20 @@ fn template_icon() -> tray_icon::Icon {
         }
     }
     tray_icon::Icon::from_rgba(rgba, n, n).expect("icon")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_table_key_has_a_menu_key() {
+        for layout in [ShortcutLayout::PhotoMechanic, ShortcutLayout::Classic] {
+            for (title, k) in keymap::menu_keys(layout) {
+                if let Some(k) = k {
+                    assert!(to_muda(k).is_some(), "{title}: {k:?}");
+                }
+            }
+        }
+    }
 }

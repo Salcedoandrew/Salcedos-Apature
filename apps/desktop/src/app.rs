@@ -591,12 +591,15 @@ fn scan_volumes(
 /// Returns the updated counters and the files whose size held for two
 /// polls; `None` when the source is gone or unreadable, in which case the
 /// caller leaves Live Ingest state untouched, as the old tick did.
+type PendingSizes = HashMap<PathBuf, (u64, u8)>;
+type ReadyToHand = (PendingSizes, Vec<PathBuf>);
+
 fn live_scan(
     src: &Path,
     recursive: bool,
-    mut pending: HashMap<PathBuf, (u64, u8)>,
+    mut pending: PendingSizes,
     handed: &HashSet<PathBuf>,
-) -> Option<(HashMap<PathBuf, (u64, u8)>, Vec<PathBuf>)> {
+) -> Option<ReadyToHand> {
     if !src.is_dir() {
         return None;
     }

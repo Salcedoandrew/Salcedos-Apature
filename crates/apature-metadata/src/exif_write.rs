@@ -11,6 +11,7 @@ use apature_core::tiff::{tag, Tiff};
 
 use crate::ExifSummary;
 
+const T_BYTE: u16 = 1;
 const T_ASCII: u16 = 2;
 const T_SHORT: u16 = 3;
 const T_LONG: u16 = 4;
@@ -219,11 +220,43 @@ pub fn orientation_only(orientation: u16) -> Vec<u8> {
     buf
 }
 
+/// Write one inline IFD value in the block's own byte order. Orientation is
+/// met in the wild as BYTE, SHORT and LONG; a type we don't understand is
+/// refused rather than written at the wrong width.
+fn write_inline_value(block: &mut [u8], pos: usize, typ: u16, v: u32, little: bool) -> bool {
+    let bytes: Vec<u8> = match typ {
+        T_BYTE => vec![v.min(u8::MAX as u32) as u8],
+        T_SHORT => {
+            let v = v.min(u16::MAX as u32) as u16;
+            if little {
+                v.to_le_bytes().to_vec()
+            } else {
+                v.to_be_bytes().to_vec()
+            }
+        }
+        T_LONG => {
+            if little {
+                v.to_le_bytes().to_vec()
+            } else {
+                v.to_be_bytes().to_vec()
+            }
+        }
+        _ => return false,
+    };
+    match block.get_mut(pos..pos + bytes.len()) {
+        Some(s) => {
+            s.copy_from_slice(&bytes);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Set IFD0's Orientation in a copied block in place. False when the block
-/// can't be parsed or has no one-value SHORT Orientation to set.
+/// can't be parsed or has no one-value BYTE/SHORT/LONG Orientation to set.
 pub fn set_orientation(block: &mut [u8], orientation: u16) -> bool {
     let little = block.starts_with(b"II");
-    let pos = {
+    let entry = {
         let Ok((t, first)) = Tiff::parse(block) else {
             return false;
         };
@@ -231,23 +264,17 @@ pub fn set_orientation(block: &mut [u8], orientation: u16) -> bool {
             return false;
         };
         match ifd0.get(tag::ORIENTATION) {
-            Some(e) if e.typ == T_SHORT && e.count == 1 => e.pos,
+            Some(e) if e.count == 1 && matches!(e.typ, T_BYTE | T_SHORT | T_LONG) => *e,
             _ => return false,
         }
     };
-    let o = orientation.clamp(1, 8);
-    let b = if little {
-        o.to_le_bytes()
-    } else {
-        o.to_be_bytes()
-    };
-    match block.get_mut(pos..pos + 2) {
-        Some(s) => {
-            s.copy_from_slice(&b);
-            true
-        }
-        None => false,
-    }
+    write_inline_value(
+        block,
+        entry.pos,
+        entry.typ,
+        orientation.clamp(1, 8) as u32,
+        little,
+    )
 }
 
 pub fn patch_for_export(block: &mut [u8], width: u32, height: u32) -> bool {
@@ -261,8 +288,14 @@ pub fn patch_for_export(block: &mut [u8], width: u32, height: u32) -> bool {
             return false;
         };
         if let Some(e) = ifd0.get(tag::ORIENTATION) {
-            if e.typ == T_SHORT && e.count == 1 {
-                writes.push((e.pos, T_SHORT, 1));
+            // The pixels are upright now, so a block whose Orientation we
+            // cannot reset must not be copied as-is: say so and let the
+            // caller write a clean block instead of exporting a photo that
+            // viewers will turn again.
+            if e.count == 1 && matches!(e.typ, T_BYTE | T_SHORT | T_LONG) {
+                writes.push((e.pos, e.typ, 1));
+            } else {
+                return false;
             }
         }
         if let Some(p) = ifd0.get(EXIF_IFD).and_then(|e| t.uint(e, 0)) {
@@ -277,31 +310,11 @@ pub fn patch_for_export(block: &mut [u8], width: u32, height: u32) -> bool {
             }
         }
     }
+    let mut ok = true;
     for (pos, typ, v) in writes {
-        match typ {
-            T_SHORT => {
-                let b = if little {
-                    (v as u16).to_le_bytes()
-                } else {
-                    (v as u16).to_be_bytes()
-                };
-                if let Some(s) = block.get_mut(pos..pos + 2) {
-                    s.copy_from_slice(&b);
-                }
-            }
-            _ => {
-                let b = if little {
-                    v.to_le_bytes()
-                } else {
-                    v.to_be_bytes()
-                };
-                if let Some(s) = block.get_mut(pos..pos + 4) {
-                    s.copy_from_slice(&b);
-                }
-            }
-        }
+        ok &= write_inline_value(block, pos, typ, v, little);
     }
-    true
+    ok
 }
 
 #[cfg(test)]
@@ -513,5 +526,36 @@ mod tests {
 
         assert!(set_orientation(&mut block, 8));
         assert_eq!(exif::from_bytes(&block).unwrap().orientation, 8);
+    }
+
+    #[test]
+    fn orientation_is_patched_whatever_integer_width_it_uses() {
+        // Cameras (and some editors) store Orientation as a BYTE or a LONG,
+        // not only as a SHORT. Refusing those made the export keep the old
+        // turn, so a photo that had been made upright was displayed sideways.
+        use apature_core::tiff::testutil::build_le;
+        for typ in [T_BYTE, T_SHORT, T_LONG] {
+            let mut block = build_le(&[(tag::ORIENTATION, typ, 1, 6u32.to_le_bytes())], b"", 0);
+            assert_eq!(
+                exif::from_bytes(&block).unwrap().orientation,
+                6,
+                "fixture type {typ}"
+            );
+            assert!(set_orientation(&mut block, 8), "set type {typ}");
+            assert_eq!(exif::from_bytes(&block).unwrap().orientation, 8);
+            assert!(patch_for_export(&mut block, 100, 50), "patch type {typ}");
+            assert_eq!(exif::from_bytes(&block).unwrap().orientation, 1);
+        }
+    }
+
+    #[test]
+    fn a_patch_that_cannot_reset_orientation_is_reported() {
+        // SLONG is not an Orientation type we can safely rewrite. Reporting
+        // false is what lets the caller fall back to a clean minimal block
+        // instead of shipping an upright image that still says "turn 6".
+        use apature_core::tiff::testutil::build_le;
+        let mut block = build_le(&[(tag::ORIENTATION, 9, 1, 6u32.to_le_bytes())], b"", 0);
+        assert!(!patch_for_export(&mut block, 100, 50));
+        assert!(!set_orientation(&mut block, 1));
     }
 }

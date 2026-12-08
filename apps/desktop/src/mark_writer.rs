@@ -90,9 +90,88 @@ pub struct Done {
 pub struct MarkWriter {
     tx: Option<Sender<Job>>,
     rx: Receiver<Done>,
+    /// Kept here as well as on the thread so a write done inline after the
+    /// thread died can still report its result.
+    done_tx: Sender<Done>,
     pending: Arc<(Mutex<usize>, Condvar)>,
     handle: Option<JoinHandle<()>>,
     next_seq: u64,
+}
+
+/// What a caught panic said, for the log and the failed result.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Run one write, turning a panic into a failed result for that photo. A
+/// crafted file or a writer bug must not kill the only writer thread and
+/// strand every queued job behind it.
+fn run_guarded(job: &Job) -> Result<usize, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job))) {
+        Ok(result) => result,
+        Err(payload) => {
+            let msg = panic_text(&*payload);
+            log::error!("writing {} panicked: {msg}", job.item.display_name());
+            Err(format!("{} write panicked: {msg}", job.work.label()))
+        }
+    }
+}
+
+/// Everything one batch from the channel owes: run each surviving job, send
+/// a [`Done`] for every seq folded into it, and decrement the pending count
+/// by the batch size no matter how the jobs went. The decrement is outside
+/// the grouping loop so waiters are still woken if grouping itself panics.
+fn process_batch<F>(
+    batch: Vec<Job>,
+    pending: &(Mutex<usize>, Condvar),
+    done_tx: &Sender<Done>,
+    run_job: F,
+) where
+    F: Fn(&Job) -> Result<usize, String>,
+{
+    let n = batch.len();
+    let grouped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for coalesced in latest_per_photo(batch) {
+            let job = coalesced.job;
+            let path = job.item.path().to_path_buf();
+            let label = job.work.label();
+            let result =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&job))) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        let msg = panic_text(&*payload);
+                        log::error!("writing {} panicked: {msg}", path.display());
+                        Err(format!("{label} write panicked: {msg}"))
+                    }
+                };
+            // Every seq folded into this job reports in with its result: its
+            // fields landed (or failed) with the surviving write, so
+            // bulk-write completion accounting resolves instead of hanging.
+            let mut seqs = coalesced.merged;
+            seqs.push(job.seq);
+            for seq in seqs {
+                let _ = done_tx.send(Done {
+                    seq,
+                    path: path.clone(),
+                    label,
+                    result: result.clone(),
+                });
+            }
+        }
+    }));
+    if grouped.is_err() {
+        log::error!("the mark writer lost a batch while grouping jobs");
+    }
+    let (m, cv) = pending;
+    let mut left = m.lock().unwrap_or_else(|e| e.into_inner());
+    *left = left.saturating_sub(n);
+    cv.notify_all();
 }
 
 /// Do one queued write. Runs on the writer thread (and inline, as a
@@ -125,6 +204,7 @@ impl MarkWriter {
     pub fn new() -> Self {
         let (tx, jobs) = mpsc::channel::<Job>();
         let (done_tx, rx) = mpsc::channel::<Done>();
+        let thread_done = done_tx.clone();
         let pending = Arc::new((Mutex::new(0usize), Condvar::new()));
         let p = pending.clone();
         let handle = std::thread::Builder::new()
@@ -133,31 +213,7 @@ impl MarkWriter {
                 while let Ok(first) = jobs.recv() {
                     let mut batch = vec![first];
                     batch.extend(jobs.try_iter());
-                    let n = batch.len();
-                    for coalesced in latest_per_photo(batch) {
-                        let job = coalesced.job;
-                        let result = run(&job);
-                        let path = job.item.path().to_path_buf();
-                        let label = job.work.label();
-                        // Every seq folded into this job reports in with
-                        // its result: its fields landed (or failed) with
-                        // the surviving write, so bulk-write completion
-                        // accounting resolves instead of hanging.
-                        let mut seqs = coalesced.merged;
-                        seqs.push(job.seq);
-                        for seq in seqs {
-                            let _ = done_tx.send(Done {
-                                seq,
-                                path: path.clone(),
-                                label,
-                                result: result.clone(),
-                            });
-                        }
-                    }
-                    let (m, cv) = &*p;
-                    let mut left = m.lock().unwrap_or_else(|e| e.into_inner());
-                    *left = left.saturating_sub(n);
-                    cv.notify_all();
+                    process_batch(batch, &p, &thread_done, run_guarded);
                 }
             })
             .map_err(|e| log::error!("could not start the mark writer: {e}"))
@@ -165,6 +221,7 @@ impl MarkWriter {
         MarkWriter {
             tx: Some(tx),
             rx,
+            done_tx,
             pending,
             handle,
             next_seq: 0,
@@ -237,7 +294,18 @@ impl MarkWriter {
                     "mark writer thread gone; writing {} inline",
                     job.item.display_name()
                 );
-                let _ = run(&job);
+                let path = job.item.path().to_path_buf();
+                let label = job.work.label();
+                let result = run_guarded(&job);
+                // Report the inline write like any other: callers waiting on
+                // this seq (bulk writes, flush-on-close) must resolve, not
+                // hang because the fallback was silent.
+                let _ = self.done_tx.send(Done {
+                    seq: job.seq,
+                    path,
+                    label,
+                    result,
+                });
             }
         }
         seq
@@ -645,6 +713,80 @@ mod tests {
         assert_eq!(e.orientation, Some(6));
         let c = e.crop.expect("crop landed");
         assert!((c.top - 0.1).abs() < 0.001 && (c.left - 0.2).abs() < 0.001);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_panicking_write_reports_every_job_and_clears_pending() {
+        // A panic in one write must not skip the jobs behind it, must not
+        // leave their callers waiting for a Done that never comes, and must
+        // not leave the pending count above zero (which stalls flush).
+        let d = folder("panic");
+        let its = items_in(&d, &["J.RAF", "K.RAF"]);
+        let job = |seq, i: usize| Job {
+            seq,
+            item: its[i].clone(),
+            work: Work::Marks {
+                marks: stars(1),
+                scheme: Box::new(ColorClassScheme::default()),
+                policy: JpegMarks::Sidecar,
+            },
+        };
+        let (done_tx, done_rx) = mpsc::channel::<Done>();
+        let pending = (Mutex::new(2usize), Condvar::new());
+        process_batch(vec![job(1, 0), job(2, 1)], &pending, &done_tx, |j| {
+            if j.seq == 1 {
+                panic!("boom")
+            } else {
+                Ok(1)
+            }
+        });
+        assert_eq!(*pending.0.lock().unwrap(), 0, "pending must drain");
+        let done: Vec<Done> = done_rx.try_iter().collect();
+        assert_eq!(done.len(), 2, "both seqs must report");
+        let first = done.iter().find(|d| d.seq == 1).unwrap();
+        assert!(
+            first.result.as_ref().unwrap_err().contains("boom"),
+            "the panic is reported as that photo's failure"
+        );
+        let second = done.iter().find(|d| d.seq == 2).unwrap();
+        assert_eq!(second.result, Ok(1), "the job after the panic still ran");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_write_done_inline_after_the_thread_died_still_reports_done() {
+        let d = folder("inline");
+        let it = items_in(&d, &["L.RAF"]).remove(0);
+        // A writer whose job channel already lost its receiver: every send
+        // fails, so submit takes the inline path.
+        let (tx, jobs) = mpsc::channel::<Job>();
+        drop(jobs);
+        let (done_tx, rx) = mpsc::channel::<Done>();
+        let mut w = MarkWriter {
+            tx: Some(tx),
+            rx,
+            done_tx,
+            pending: Arc::new((Mutex::new(0), Condvar::new())),
+            handle: None,
+            next_seq: 0,
+        };
+        let seq = w.submit(
+            it.clone(),
+            stars(2),
+            ColorClassScheme::default(),
+            JpegMarks::Sidecar,
+        );
+        assert!(
+            w.wait_idle(Duration::from_secs(2)),
+            "the inline fallback must not stall flush"
+        );
+        assert_eq!(w.pending(), 0);
+        let done = w.poll();
+        assert_eq!(done.len(), 1, "the fallback must report its result");
+        assert_eq!(done[0].seq, seq);
+        assert_eq!(done[0].result, Ok(1));
+        assert_eq!(read_rating(&it), 2, "the inline write landed");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

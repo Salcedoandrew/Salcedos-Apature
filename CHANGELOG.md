@@ -3,6 +3,15 @@
 All notable, user-visible changes. Versions follow semantic versioning;
 0.x while the app is finding its shape.
 
+## [Unreleased]
+
+### Fixed
+- Exporting a photo onto itself is now refused. An export whose output would land on the source photo, one of its variants, or its sidecar stops with an error instead of overwriting the original, even when overwrite is allowed.
+- Replacing a photo during ingest keeps its original dates, and a TIFF whose header repeats its image strips to inflate the decode is refused before it can use far more memory than the picture needs.
+- An orientation fix that cannot be patched into a JPEG now falls back to a fresh metadata block with a warning, and an XMP packet that is not valid UTF-8 stops the write instead of being silently replaced.
+- Folder delivery no longer follows a planted symlink at its temporary path, and the marking worker survives a bad job instead of dying quietly with marks stuck pending.
+- Ingest now reports when a copy only partly synced to disk instead of calling it a full success, the already-copied record is far harder for two different photos to collide on, an extreme crop no longer crashes, and an FTP server refusing binary mode now fails the delivery instead of corrupting it silently.
+
 ## [0.2.2] — 2026-12-06
 
 ### Fixed

@@ -153,11 +153,29 @@ impl Remote for LocalFolder {
         if let Some(p) = dst.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
-        let n = std::fs::copy(local, dst).map_err(|e| e.to_string())?;
-        std::fs::File::open(dst)
-            .and_then(|f| f.sync_all())
+        // `fs::copy` opens the destination with truncate and follows a
+        // symlink there, so a `.<name>.part…` name someone else created
+        // would redirect this copy over their target. Open exclusively
+        // instead: the part name is ours alone, and if it exists we fail
+        // rather than overwrite whatever is behind it.
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
             .map_err(|e| e.to_string())?;
-        Ok(n)
+        let mut src = std::fs::File::open(local).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 1 << 16];
+        let mut total = 0u64;
+        loop {
+            let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            total += n as u64;
+        }
+        out.sync_all().map_err(|e| e.to_string())?;
+        Ok(total)
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
         std::fs::rename(from, to).map_err(|e| e.to_string())
@@ -322,15 +340,32 @@ fn unique_probe_path(dir: &Path) -> PathBuf {
 /// Counter so two deliveries from this process never share a part name.
 static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A part name unique to this process: two app instances delivering the
+/// A part name unique to this delivery: two app instances delivering the
 /// same file must not share one `.part` file, or the SFTP rename with
 /// OVERWRITE would publish a byte-interleaved file with no error.
+///
+/// The process id and counter alone are guessable, and a part name that can
+/// be guessed is one a local attacker can pre-create (as a symlink, say)
+/// before the copy opens it. Wall-clock nanoseconds make it unpredictable,
+/// the same way [`unique_probe_path`] does for the write probe.
 fn unique_part_name(base: &str, name: &str) -> String {
     let n = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     remote_path(
         base,
-        Path::new(&format!(".{name}.part{}-{n}", std::process::id())),
+        Path::new(&format!(".{name}.part{}-{nanos}-{n}", std::process::id())),
     )
+}
+
+/// Turn the server's answer to `TYPE I` into a delivery error: silently
+/// continuing in ASCII mode corrupts binary files.
+fn set_binary_type(result: Result<(), suppaftp::FtpError>, addr: &str) -> Result<(), DeliverError> {
+    result.map_err(|e| {
+        DeliverError::Connect(addr.to_string(), format!("set binary transfer type: {e}"))
+    })
 }
 
 fn connect(target: &Target, secret: &str) -> Result<Box<dyn Remote>, DeliverError> {
@@ -395,7 +430,10 @@ fn connect(target: &Target, secret: &str) -> Result<Box<dyn Remote>, DeliverErro
             }
             s.login(&target.user, &secret.to_string())
                 .map_err(|e| DeliverError::Login(target.user.clone(), e.to_string()))?;
-            let _ = s.transfer_type(suppaftp::types::FileType::Binary);
+            // A hello that leaves the control connection in ASCII mode
+            // would let the server rewrite line endings and corrupt every
+            // file, so a refused TYPE I is a failed delivery, not a shrug.
+            set_binary_type(s.transfer_type(suppaftp::types::FileType::Binary), &addr)?;
             if !target.dir.trim().is_empty() {
                 // Create the folder if the desk lets us; then it must exist.
                 let _ = s.mkdir(target.dir.trim());
@@ -723,6 +761,53 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn folder_part_name_is_unpredictable_and_never_follows_a_symlink() {
+        // The part name carries pid + clock + counter, so two deliveries in
+        // the same process differ (the old name only used pid + counter).
+        let a = unique_part_name("", "IMG_0001.JPG");
+        let b = unique_part_name("", "IMG_0001.JPG");
+        assert_ne!(a, b, "part names must not repeat: {a} {b}");
+
+        // A symlink sitting at the part name must not be followed: the copy
+        // opens its destination exclusively, so the victim keeps its bytes.
+        let out = tempfile::tempdir().unwrap();
+        let src = out.path().join("IMG_0001.JPG");
+        std::fs::write(&src, b"new pixels").unwrap();
+        let victim = out.path().join("victim.txt");
+        std::fs::write(&victim, b"do not overwrite me").unwrap();
+        let part = out.path().join("part");
+        std::os::unix::fs::symlink(&victim, &part).unwrap();
+        let err = LocalFolder
+            .put(&src, part.to_str().unwrap())
+            .expect_err("an existing part name must not be followed");
+        assert!(!err.is_empty());
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do not overwrite me",
+            "the symlink target must keep its bytes"
+        );
+    }
+
+    #[test]
+    fn a_refused_binary_transfer_type_fails_the_connection() {
+        // Finding P1-4: `TYPE I` used to be discarded with `let _ =`, which
+        // let an ASCII-mode connection corrupt every file silently.
+        let ok: Result<(), suppaftp::FtpError> = Ok(());
+        assert!(set_binary_type(ok, "desk.local:21").is_ok());
+        let refused = Err(suppaftp::FtpError::UnexpectedResponse(
+            suppaftp::types::Response::new(
+                suppaftp::Status::BadCommand,
+                b"TYPE I not understood".to_vec(),
+            ),
+        ));
+        let err = set_binary_type(refused, "desk.local:21").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("binary transfer type"), "{msg}");
+        assert!(msg.contains("500"), "{msg}");
     }
 
     #[test]
