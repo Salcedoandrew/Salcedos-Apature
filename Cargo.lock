@@ -334,7 +334,6 @@ name = "apature-metadata"
 version = "0.2.2"
 dependencies = [
  "apature-core",
- "memmap2",
  "regex",
  "serde",
  "tempfile",
@@ -348,7 +347,6 @@ dependencies = [
  "apature-core",
  "image",
  "jpeg-decoder",
- "memmap2",
  "tempfile",
  "thiserror 2.0.21",
 ]
