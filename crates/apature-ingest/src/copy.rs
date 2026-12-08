@@ -236,11 +236,7 @@ fn weaker(a: SyncQuality, b: SyncQuality) -> SyncQuality {
 /// odd enough to refuse `link(2)` is not one to trust with a single pass,
 /// and a copy that does not read back identical is removed rather than
 /// published.
-fn publish_exclusive(
-    tmp: &Path,
-    dst: &Path,
-    flush: Flusher,
-) -> Result<SyncQuality, IngestError> {
+fn publish_exclusive(tmp: &Path, dst: &Path, flush: Flusher) -> Result<SyncQuality, IngestError> {
     let mut output = match OpenOptions::new().write(true).create_new(true).open(dst) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {

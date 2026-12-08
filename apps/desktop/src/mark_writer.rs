@@ -141,16 +141,15 @@ fn process_batch<F>(
             let job = coalesced.job;
             let path = job.item.path().to_path_buf();
             let label = job.work.label();
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_job(&job)
-            })) {
-                Ok(result) => result,
-                Err(payload) => {
-                    let msg = panic_text(&*payload);
-                    log::error!("writing {} panicked: {msg}", path.display());
-                    Err(format!("{label} write panicked: {msg}"))
-                }
-            };
+            let result =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&job))) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        let msg = panic_text(&*payload);
+                        log::error!("writing {} panicked: {msg}", path.display());
+                        Err(format!("{label} write panicked: {msg}"))
+                    }
+                };
             // Every seq folded into this job reports in with its result: its
             // fields landed (or failed) with the surviving write, so
             // bulk-write completion accounting resolves instead of hanging.

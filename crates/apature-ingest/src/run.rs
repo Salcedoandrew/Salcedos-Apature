@@ -114,13 +114,14 @@ pub fn run(
             failed: Vec::new(),
             warnings: Vec::new(),
         };
-        let note_sync = |outcome: &mut FileOutcome, report: &mut Report, r: &CopyReport, dst: &PathBuf| {
-            if r.sync != SyncQuality::Full {
-                let w = sync_warning(dst);
-                outcome.warnings.push(w.clone());
-                report.warnings.push(w);
-            }
-        };
+        let note_sync =
+            |outcome: &mut FileOutcome, report: &mut Report, r: &CopyReport, dst: &PathBuf| {
+                if r.sync != SyncQuality::Full {
+                    let w = sync_warning(dst);
+                    outcome.warnings.push(w.clone());
+                    report.warnings.push(w);
+                }
+            };
         let wanted = 1 + e.secondary.is_some() as usize;
         match copy_verified(&e.source, &e.primary) {
             Ok(r) => {

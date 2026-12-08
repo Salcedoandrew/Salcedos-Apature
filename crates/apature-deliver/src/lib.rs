@@ -356,20 +356,16 @@ fn unique_part_name(base: &str, name: &str) -> String {
         .unwrap_or(0);
     remote_path(
         base,
-        Path::new(&format!(
-            ".{name}.part{}-{nanos}-{n}",
-            std::process::id()
-        )),
+        Path::new(&format!(".{name}.part{}-{nanos}-{n}", std::process::id())),
     )
 }
 
 /// Turn the server's answer to `TYPE I` into a delivery error: silently
 /// continuing in ASCII mode corrupts binary files.
-fn set_binary_type(
-    result: Result<(), suppaftp::FtpError>,
-    addr: &str,
-) -> Result<(), DeliverError> {
-    result.map_err(|e| DeliverError::Connect(addr.to_string(), format!("set binary transfer type: {e}")))
+fn set_binary_type(result: Result<(), suppaftp::FtpError>, addr: &str) -> Result<(), DeliverError> {
+    result.map_err(|e| {
+        DeliverError::Connect(addr.to_string(), format!("set binary transfer type: {e}"))
+    })
 }
 
 fn connect(target: &Target, secret: &str) -> Result<Box<dyn Remote>, DeliverError> {
