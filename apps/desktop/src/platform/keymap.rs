@@ -69,6 +69,7 @@ pub const PM_BARE_KEYS: [&str; 13] = [
     "[", "]", "M", "I", "0", "1", "2", "3", "4", "5", "6", "7", "8",
 ];
 
+#[cfg(test)]
 /// Bare keys the egui handler owns only while Preview is open, in both
 /// layouts: G closes Preview (in the crop tool G cycles the guides instead).
 /// No menu item may take them bare, or the press would do two things.

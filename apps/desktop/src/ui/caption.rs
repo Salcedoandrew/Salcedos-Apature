@@ -254,8 +254,7 @@ pub fn show_photo(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
             c,
         );
     }
-    if app.cols > 0 {
-        let row = app.cursor_pos() / app.cols;
+    if let Some(row) = app.cursor_pos().checked_div(app.cols) {
         let rows = app.row_count();
         app.schedule_thumbs(row.saturating_sub(1)..(row + 2).min(rows));
     }

@@ -14,7 +14,7 @@ use apature_core::PhotoItem;
 use apature_metadata::{iptc, xmp, Iptc};
 use rayon::prelude::*;
 
-use crate::copy::{copy_verified, is_optional_step_unsupported, IngestError};
+use crate::copy::{copy_verified, is_optional_step_unsupported, IngestError, SyncQuality};
 use crate::plan::{civil_from_days, facts_for, PlanError, Skip};
 use crate::template::{expand, sanitize_component, Facts};
 
@@ -407,6 +407,22 @@ type DateSetter = fn(&Path, &Path) -> std::io::Result<()>;
 pub struct CopyPreserved {
     pub bytes: u64,
     pub date_warning: Option<String>,
+    /// The copy landed but the filesystem refused a full flush, so it was
+    /// only fsynced; reported so a run can warn instead of assuming the
+    /// bytes reached the media.
+    pub sync_warning: Option<String>,
+}
+
+/// A copy that could not be forced all the way to the media, worded for
+/// [`CopyOutcome::warnings`].
+fn sync_warning(dst: &Path, sync: SyncQuality) -> Option<String> {
+    (sync != SyncQuality::Full).then(|| {
+        format!(
+            "{}: copied and verified, but the filesystem refused a full flush; \
+             the copy was fsynced only and may not have reached the media",
+            dst.display()
+        )
+    })
 }
 
 /// Verified byte-for-byte copy that keeps the dates. With `replace`, an
@@ -439,7 +455,10 @@ fn copy_preserving_with(
         // using it; anything there is debris from a dead one.
         let _ = fs::remove_file(&tmp);
         let r = copy_verified(src, &tmp)?;
-        let date_warning = keep_dates(src, dst, set_dates)?;
+        let sync_warning = sync_warning(dst, r.sync);
+        // Set the dates on the file that will actually replace `dst`, not on
+        // the old `dst` that is about to be renamed over.
+        let date_warning = keep_dates(src, &tmp, set_dates)?;
         if let Err(e) = fs::rename(&tmp, dst) {
             let _ = fs::remove_file(&tmp);
             return Err(IngestError::io(
@@ -451,13 +470,16 @@ fn copy_preserving_with(
         return Ok(CopyPreserved {
             bytes: r.bytes,
             date_warning,
+            sync_warning,
         });
     }
     let r = copy_verified(src, dst)?;
+    let sync_warning = sync_warning(dst, r.sync);
     let date_warning = keep_dates(src, dst, set_dates)?;
     Ok(CopyPreserved {
         bytes: r.bytes,
         date_warning,
+        sync_warning,
     })
 }
 
@@ -556,6 +578,9 @@ pub fn run_copy(
             Ok(c) => {
                 out.bytes += c.bytes;
                 if let Some(w) = c.date_warning {
+                    out.warnings.push(w);
+                }
+                if let Some(w) = c.sync_warning {
                     out.warnings.push(w);
                 }
                 out.copied.push((e.source.clone(), e.destination.clone()));
@@ -699,9 +724,23 @@ mod tests {
         let p = plan_copy(&refs, &o).unwrap();
         assert_eq!(names(&p), ["A.NEF", "A.JPG", "B.NEF"]);
         assert_eq!(p.replacing, 1);
+        // The replacement must carry the source's date, not the date of the
+        // old file it replaced (or the temp file's creation time).
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        File::options()
+            .write(true)
+            .open(d.path().join("src/A.JPG"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
         let r = run_copy(&p, &AtomicBool::new(false), None, |_| {});
         assert!(r.failed.is_empty(), "{:?}", r.failed);
         assert_eq!(fs::read(out.join("A.JPG")).unwrap(), b"bytes of A.JPG");
+        assert_eq!(
+            fs::metadata(out.join("A.JPG")).unwrap().modified().unwrap(),
+            old,
+            "the replacement keeps the source's date"
+        );
 
         // A template without a counter repeats names within the batch; those
         // are numbered whatever the policy, so no photo is lost.

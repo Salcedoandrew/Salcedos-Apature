@@ -45,10 +45,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
     let rects = split(rect, panes.len());
     // Moving to another photo while zoomed re-centres it unless Lock
     // scrolling is on (compare panes always share one pan).
-    if !compare && app.pv.mode == ZoomMode::OneToOne && !app.pv.lock_scroll {
-        if app.pv.last_pos.is_some_and(|last| last != app.cursor_pos()) {
-            app.pv.center = Vec2::splat(0.5);
-        }
+    if !compare
+        && app.pv.mode == ZoomMode::OneToOne
+        && !app.pv.lock_scroll
+        && app.pv.last_pos.is_some_and(|last| last != app.cursor_pos())
+    {
+        app.pv.center = Vec2::splat(0.5);
     }
 
     ui.painter().rect_filled(rect, CornerRadius::ZERO, t.photo);
@@ -86,8 +88,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
         }
         app.pool.retain_previews(&app.preview_wanted());
     }
-    if app.cols > 0 {
-        let row = app.cursor_pos() / app.cols;
+    if let Some(row) = app.cursor_pos().checked_div(app.cols) {
         let rows = app.row_count();
         app.schedule_thumbs(row.saturating_sub(1)..(row + 2).min(rows));
     }
@@ -381,11 +382,14 @@ fn draw_pane(
         // while dragging); a click without a drag zooms in on that point
         // (magnifier +) or back to fit (magnifier −). egui tells a click
         // from a drag by a few points of movement. All of it is instant.
-        if !cropping && zoomed && (focused || !compare) && !ui.input(|i| i.modifiers.command) {
-            if resp.dragged() {
-                let d = resp.drag_delta();
-                app.pv.center -= Vec2::new(d.x / size_pts.x, d.y / size_pts.y);
-            }
+        if !cropping
+            && zoomed
+            && (focused || !compare)
+            && !ui.input(|i| i.modifiers.command)
+            && resp.dragged()
+        {
+            let d = resp.drag_delta();
+            app.pv.center -= Vec2::new(d.x / size_pts.x, d.y / size_pts.y);
         }
         if !cropping && !compare {
             if resp.dragged() && zoomed {

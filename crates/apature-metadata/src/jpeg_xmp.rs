@@ -42,6 +42,8 @@ pub enum JpegXmpError {
     Xmp(#[from] XmpError),
     #[error("embedded packet in {0} did not read back with the requested marks; original left untouched")]
     Verify(std::path::PathBuf),
+    #[error("the embedded XMP packet is not valid UTF-8; refusing to overwrite it")]
+    NotUtf8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,11 +119,19 @@ pub fn is_exif_segment(data: &[u8], s: &Segment) -> bool {
 }
 
 /// The existing packet text, if any.
+///
+/// A segment that is present but not valid UTF-8 is an error, not `None`:
+/// callers replace the packet they read, and reporting "no packet" here made
+/// a malformed-but-present packet look absent, so the next mark overwrote
+/// whatever it held.
 pub fn packet(data: &[u8]) -> Result<Option<&str>, JpegXmpError> {
     for s in header_segments(data)? {
         if is_xmp_segment(data, &s) {
             let body = &data[s.start + 4 + XMP_SIG.len()..s.end];
-            return Ok(std::str::from_utf8(body).ok());
+            return match std::str::from_utf8(body) {
+                Ok(text) => Ok(Some(text)),
+                Err(_) => Err(JpegXmpError::NotUtf8),
+            };
         }
     }
     Ok(None)
@@ -410,6 +420,41 @@ mod tests {
             &out2[out2.len() - 8..],
             &src[src.len() - 8..],
             "scan data and EOI intact"
+        );
+    }
+
+    #[test]
+    fn a_packet_that_is_not_utf8_is_refused_not_overwritten() {
+        // A packet present but unreadable (UTF-16, corruption) used to look
+        // like "no packet", so the next mark replaced it and destroyed data
+        // another tool had put there. Reading it must say so, and writing
+        // must leave the file untouched.
+        let src = skeleton(false);
+        let bad_seg = segment(0xE1, "XMP", XMP_SIG, &[0xFF, 0xFE, 0x00, 0x41]).unwrap();
+        let mut data = src[..2].to_vec();
+        data.extend_from_slice(&bad_seg);
+        data.extend_from_slice(&src[2..]);
+        assert!(matches!(packet(&data), Err(JpegXmpError::NotUtf8)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("IMG_0002.JPG");
+        fs::write(&p, &data).unwrap();
+        let err = write_marks(&p, &marks()).unwrap_err();
+        assert!(matches!(err, JpegXmpError::NotUtf8), "{err}");
+        assert_eq!(fs::read(&p).unwrap(), data, "the original is untouched");
+    }
+
+    #[test]
+    fn a_missing_packet_is_still_absent() {
+        // The distinction must not make a plain JPEG an error.
+        assert!(packet(&skeleton(false)).unwrap().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("IMG_0003.JPG");
+        fs::write(&p, skeleton(false)).unwrap();
+        write_marks(&p, &marks()).unwrap();
+        assert_eq!(
+            xmp::parse(packet(&fs::read(&p).unwrap()).unwrap().unwrap()),
+            marks()
         );
     }
 

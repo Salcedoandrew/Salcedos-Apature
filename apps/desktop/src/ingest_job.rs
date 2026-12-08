@@ -306,6 +306,7 @@ mod tests {
                 source: source.to_path_buf(),
                 verified: vec![primary.to_path_buf()],
                 failed: vec![],
+                warnings: vec![],
             },
         )
     }
@@ -484,6 +485,7 @@ mod tests {
                 source: new_src.clone(),
                 verified: vec![],
                 failed: vec![(new_dest.clone(), "hash mismatch".into())],
+                warnings: vec![],
             }],
             ..Default::default()
         };

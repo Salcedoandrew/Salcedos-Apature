@@ -41,10 +41,7 @@ impl Filter {
                 return false;
             }
         }
-        if self.pairs_only && !item.is_pair() {
-            return false;
-        }
-        true
+        !(self.pairs_only && !item.is_pair())
     }
 
     /// Human chips for the toolbar, one per active clause.

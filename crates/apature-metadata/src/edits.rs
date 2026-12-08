@@ -61,13 +61,31 @@ impl Crop {
     }
 
     /// Pixel rectangle `(x, y, w, h)` inside a `width` × `height` image.
+    ///
+    /// Never panics, whatever the fractions: a crop read from a sidecar (or
+    /// built by a caller that skipped [`Crop::normalized`]) may round `left`
+    /// to the full width, which used to make `clamp(x0 + 1, width)` panic
+    /// because its minimum exceeded its maximum. Everything here saturates
+    /// and the result is always at least one pixel inside the image.
     pub fn pixels(&self, width: u32, height: u32) -> (u32, u32, u32, u32) {
-        let x0 = (self.left * width as f32).round() as u32;
-        let y0 = (self.top * height as f32).round() as u32;
-        let x1 = ((self.right * width as f32).round() as u32).clamp(x0 + 1, width.max(1));
-        let y1 = ((self.bottom * height as f32).round() as u32).clamp(y0 + 1, height.max(1));
-        let x0 = x0.min(x1 - 1);
-        let y0 = y0.min(y1 - 1);
+        let (w, h) = (width.max(1), height.max(1));
+        // Rounds a fraction to a pixel, clamped to `0..=hi`; NaN lands on 0,
+        // while an infinite fraction saturates to the near (0) or far (hi)
+        // edge like any other out-of-range value.
+        let at = |f: f32, hi: u32| -> u32 {
+            let v = (f * hi as f32).round();
+            if v.is_nan() {
+                0
+            } else {
+                v.clamp(0.0, hi as f32) as u32
+            }
+        };
+        // At least one pixel of the image must remain, so the origin stops
+        // one short of the far edge (`w >= 1`, so this cannot underflow).
+        let x0 = at(self.left, w).min(w - 1);
+        let y0 = at(self.top, h).min(h - 1);
+        let x1 = at(self.right, w).max(x0 + 1);
+        let y1 = at(self.bottom, h).max(y0 + 1);
         (x0, y0, x1 - x0, y1 - y0)
     }
 }
@@ -468,5 +486,48 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn pixels_never_panics_at_the_edges() {
+        // `left` rounds onto the full width: the old `clamp(x0 + 1, width)`
+        // panicked here because its minimum was larger than its maximum.
+        let c = Crop {
+            top: 0.0,
+            left: 1.0,
+            bottom: 1.0,
+            right: 1.0,
+        };
+        assert_eq!(c.pixels(100, 50), (99, 0, 1, 50));
+        // Inverted and out-of-range fractions are clamped, not trusted.
+        let c = Crop {
+            top: 2.0,
+            left: -3.0,
+            bottom: -1.0,
+            right: 0.0,
+        };
+        let (x, y, w, h) = c.pixels(10, 10);
+        assert_eq!((x, y, w), (0, 9, 1));
+        assert_eq!(h, 1);
+        // Non-finite input lands on 0 instead of saturating to the edge.
+        let c = Crop {
+            top: f32::NAN,
+            left: f32::NAN,
+            bottom: f32::INFINITY,
+            right: f32::NAN,
+        };
+        let (x, y, w, h) = c.pixels(8, 8);
+        assert_eq!((x, y), (0, 0));
+        assert_eq!((w, h), (1, 8));
+        // Zero-size images still yield a rectangle inside the image.
+        assert_eq!(c.pixels(0, 0), (0, 0, 1, 1));
+        // The ordinary case is unchanged.
+        let c = Crop {
+            top: 0.25,
+            left: 0.25,
+            bottom: 0.75,
+            right: 0.75,
+        };
+        assert_eq!(c.pixels(400, 200), (100, 50, 200, 100));
     }
 }

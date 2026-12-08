@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::copy::copy_verified;
+use crate::copy::{copy_verified, CopyReport, SyncQuality};
 use crate::ledger::Ledger;
 use crate::plan::Plan;
 
@@ -33,6 +33,20 @@ pub struct FileOutcome {
     pub source: PathBuf,
     pub verified: Vec<PathBuf>,
     pub failed: Vec<(PathBuf, String)>,
+    /// Copies that landed but not as durably as asked: the destination's
+    /// filesystem refused the full flush and the copy fell back to
+    /// `fsync(2)`. The bytes are verified; only the guarantee is weaker.
+    pub warnings: Vec<String>,
+}
+
+/// A copy that reached its destination but could not be forced all the way
+/// to the media, worded for the run report.
+fn sync_warning(destination: &std::path::Path) -> String {
+    format!(
+        "{}: copied and verified, but the filesystem refused a full flush; \
+         the copy was fsynced only and may not have reached the media",
+        destination.display()
+    )
 }
 
 impl FileOutcome {
@@ -50,6 +64,8 @@ pub struct Report {
     /// Saving the ledger at the end failed; the copies themselves are fine,
     /// but "only new" will offer these files again next time.
     pub ledger_error: Option<String>,
+    /// Every per-file warning, flattened (durability of each copy).
+    pub warnings: Vec<String>,
 }
 
 impl Report {
@@ -96,11 +112,20 @@ pub fn run(
             source: e.source.clone(),
             verified: Vec::new(),
             failed: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let note_sync = |outcome: &mut FileOutcome, report: &mut Report, r: &CopyReport, dst: &PathBuf| {
+            if r.sync != SyncQuality::Full {
+                let w = sync_warning(dst);
+                outcome.warnings.push(w.clone());
+                report.warnings.push(w);
+            }
         };
         let wanted = 1 + e.secondary.is_some() as usize;
         match copy_verified(&e.source, &e.primary) {
             Ok(r) => {
                 report.bytes_copied += r.bytes;
+                note_sync(&mut outcome, &mut report, &r, &e.primary);
                 outcome.verified.push(e.primary.clone());
                 on_event(Event::Verified {
                     index,
@@ -110,6 +135,7 @@ pub fn run(
                     match copy_verified(&e.primary, sec) {
                         Ok(r2) => {
                             report.bytes_copied += r2.bytes;
+                            note_sync(&mut outcome, &mut report, &r2, sec);
                             outcome.verified.push(sec.clone());
                             on_event(Event::Verified {
                                 index,

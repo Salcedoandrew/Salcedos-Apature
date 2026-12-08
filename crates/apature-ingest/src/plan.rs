@@ -209,7 +209,7 @@ pub fn facts_for(item: &PhotoItem, variant_path: &Path, headline: Option<&str>) 
 }
 
 /// Build the plan. Fast enough to run on every option change for a card
-/// (one EXIF read per item, one 64 KiB fingerprint per file when `only_new`).
+/// (one EXIF read per item, one head+tail fingerprint per file when `only_new`).
 /// What one photo would be called under `opts`: the folder (relative to the
 /// destination, "" when the folder template is empty) and the file name.
 /// Uses exactly the expansion and sanitising the planner uses, so the Ingest
