@@ -14,6 +14,7 @@ All notable, user-visible changes. Versions follow semantic versioning;
 - A folder scan that could not read part of the tree no longer reports a clean, verified ingest: the unreadable parts are listed as warnings, the run is marked not fully verified, and the completion summary says so.
 - A companion file (such as a WAV or XMP sidecar) that exists but cannot be checked is now recorded as skipped with a reason, and its photo is not marked as already copied, so it is offered again next run instead of vanishing silently.
 - Exports that had to fall back partway — unreadable edits, a crop that could not be applied, a RAW file that fell back to its preview, metadata that could not be written — now list each fallback as a warning, and sending after export waits for confirmation when warnings exist instead of delivering a quietly degraded file.
+- Exports and extracted previews that keep the camera's EXIF no longer carry its embedded thumbnail, its GPS location, or stale artist/copyright text: the thumbnail chain and location pointer are removed and the rights are rewritten to match the caption data being written. If a block cannot be cleaned safely, a fresh minimal block is written instead.
 
 ## [0.2.2] — 2026-12-06
 
