@@ -16,6 +16,7 @@ All notable, user-visible changes. Versions follow semantic versioning;
 - Exports that had to fall back partway — unreadable edits, a crop that could not be applied, a RAW file that fell back to its preview, metadata that could not be written — now list each fallback as a warning, and sending after export waits for confirmation when warnings exist instead of delivering a quietly degraded file.
 - Exports and extracted previews that keep the camera's EXIF no longer carry its embedded thumbnail, its GPS location, or stale artist/copyright text: the thumbnail chain and location pointer are removed and the rights are rewritten to match the caption data being written. If a block cannot be cleaned safely, a fresh minimal block is written instead.
 - Sidecars written by other tools are read and edited correctly even when they use single-quoted values, bind a namespace to an unusual prefix, or write a property as an empty element: marks and captions update in place instead of being missed or duplicated.
+- Writing marks or captions into a photo or sidecar now keeps the file's permissions (a private or read-only file stays that way), writes through symlinks to the real photo instead of replacing the link, and keeps hardlinked copies in sync.
 
 ## [0.2.2] — 2026-12-06
 

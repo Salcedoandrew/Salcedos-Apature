@@ -359,6 +359,96 @@ pub fn satisfies(want: &XmpMarks, got: &XmpMarks) -> bool {
         })
 }
 
+/// The file a write to `path` must actually land on. A symlink is
+/// resolved so the link survives and the real file is edited; renaming
+/// over the link itself would leave the photo unchanged while the marks
+/// look saved. A path that does not exist yet is its own target; a
+/// dangling symlink fails canonicalize and that error is returned rather
+/// than silently replacing the link.
+pub(crate) fn resolve_target(path: &Path) -> io::Result<std::path::PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() => fs::canonicalize(path),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `bytes` over the file at `path` (resolved through symlinks),
+/// preserving its permission bits: temp → fsync → copy permissions →
+/// `before_rename` → rename, temp removed on failure.
+///
+/// A hardlinked file (nlink > 1) is written in place instead — renaming
+/// would break the link and leave the other name stale. That trades
+/// away rename atomicity for that file: a crash mid-write can leave it
+/// torn, where the rename path cannot. The bytes written have already
+/// passed the caller's read-back verification before this is called.
+pub(crate) fn replace_atomically(
+    path: &Path,
+    tmp_for: impl FnOnce(&Path) -> std::path::PathBuf,
+    bytes: &[u8],
+    before_rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let target = resolve_target(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata(&target).is_ok_and(|md| md.nlink() > 1) {
+            return write_in_place(&target, bytes);
+        }
+    }
+    let tmp = tmp_for(&target);
+    let result = (|| {
+        fs::write(&tmp, bytes)?;
+        fs::File::open(&tmp)?.sync_all()?;
+        // The replacement must not come back with default permissions: a
+        // 0600 photo stays 0600, a read-only file stays read-only.
+        if let Ok(md) = fs::metadata(&target) {
+            fs::set_permissions(&tmp, md.permissions())?;
+        }
+        before_rename(&target, &tmp)?;
+        fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Overwrite `target`'s bytes without renaming (see
+/// [`replace_atomically`] for when and why). Dates are captured first
+/// and restored after, best-effort: the bytes are already written by
+/// then, so a date failure must not report the write as failed.
+fn write_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let times = fs::metadata(target).ok().map(|m| {
+        #[allow(unused_mut)]
+        let mut times = fs::FileTimes::new();
+        if let Ok(t) = m.modified() {
+            times = times.set_modified(t);
+        }
+        if let Ok(t) = m.accessed() {
+            times = times.set_accessed(t);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::FileTimesExt;
+            if let Ok(c) = m.created() {
+                times = times.set_created(c);
+            }
+        }
+        times
+    });
+    let mut f = fs::OpenOptions::new().write(true).open(target)?;
+    f.write_all(bytes)?;
+    f.set_len(bytes.len() as u64)?;
+    f.sync_all()?;
+    if let Some(times) = times {
+        let _ = f.set_times(times);
+    }
+    Ok(())
+}
+
 /// Generic atomic sidecar edit: read (or start empty), `edit` the text,
 /// `verify` the result, then temp → fsync → rename. The original is never
 /// touched unless verification passes.
@@ -384,16 +474,12 @@ pub fn write_sidecar_with(
     if !verify(&updated) {
         return Err(XmpError::Verify(path.to_path_buf()));
     }
-    let tmp = path.with_extension(format!("xmp.tmp{}-{}", std::process::id(), next_tmp_seq()));
-    let result = (|| {
-        fs::write(&tmp, updated.as_bytes())?;
-        fs::File::open(&tmp)?.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result?;
+    replace_atomically(
+        path,
+        |t| t.with_extension(format!("xmp.tmp{}-{}", std::process::id(), next_tmp_seq())),
+        updated.as_bytes(),
+        |_, _| Ok(()),
+    )?;
     // New or replaced: the sidecar now has this name, whatever was guessed.
     apature_core::sidecars::note_written(path);
     Ok(())
@@ -421,16 +507,12 @@ pub fn write_marks(path: &Path, marks: &XmpMarks) -> Result<(), XmpError> {
     if !satisfies(marks, &parse(&updated)) {
         return Err(XmpError::Verify(path.to_path_buf()));
     }
-    let tmp = path.with_extension(format!("xmp.tmp{}-{}", std::process::id(), next_tmp_seq()));
-    let result = (|| {
-        fs::write(&tmp, updated.as_bytes())?;
-        fs::File::open(&tmp)?.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result?;
+    replace_atomically(
+        path,
+        |t| t.with_extension(format!("xmp.tmp{}-{}", std::process::id(), next_tmp_seq())),
+        updated.as_bytes(),
+        |_, _| Ok(()),
+    )?;
     // New or replaced: the sidecar now has this name, whatever was guessed.
     apature_core::sidecars::note_written(path);
     Ok(())
@@ -1026,6 +1108,69 @@ mod tests {
             1,
             "no temp file left behind"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn edits_preserve_permissions_symlinks_and_hardlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let scheme = ColorClassScheme::default();
+        let marks = XmpMarks::from_marks(
+            &Marks {
+                rating: Rating(4),
+                color_class: ColorClass(1),
+                tagged: true,
+            },
+            &scheme,
+        );
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // A read-only sidecar keeps its mode through an edit (the rename
+        // succeeds on directory permission; the replacement must not come
+        // back writable).
+        let ro = dir.path().join("ro.xmp");
+        fs::write(&ro, PM_STYLE).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+        write_marks(&ro, &marks).unwrap();
+        assert_eq!(mode(&ro), 0o444, "read-only mode survives the edit");
+        assert_eq!(read_sidecar(&ro).unwrap().unwrap().rating, Some(4));
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // A private sidecar stays private.
+        let priv_p = dir.path().join("priv.xmp");
+        fs::write(&priv_p, PM_STYLE).unwrap();
+        fs::set_permissions(&priv_p, fs::Permissions::from_mode(0o600)).unwrap();
+        write_marks(&priv_p, &marks).unwrap();
+        assert_eq!(mode(&priv_p), 0o600);
+
+        // A symlinked sidecar: the link survives and the target is edited.
+        let target = dir.path().join("real.xmp");
+        fs::write(&target, PM_STYLE).unwrap();
+        let link = dir.path().join("link.xmp");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_marks(&link, &marks).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself must not be replaced"
+        );
+        assert_eq!(
+            read_sidecar(&target).unwrap().unwrap().rating,
+            Some(4),
+            "the real file carries the marks"
+        );
+
+        // A hardlinked sidecar: both names see the edit, still one inode.
+        let a = dir.path().join("a.xmp");
+        let b = dir.path().join("b.xmp");
+        fs::write(&a, PM_STYLE).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        write_marks(&a, &marks).unwrap();
+        assert_eq!(fs::metadata(&a).unwrap().nlink(), 2, "link not broken");
+        assert_eq!(read_sidecar(&b).unwrap().unwrap().rating, Some(4));
     }
 
     #[test]
