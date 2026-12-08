@@ -1172,15 +1172,26 @@ fn cmd_export(
                     o.exif,
                     o.millis
                 );
+                for w in &o.warnings {
+                    eprintln!("warning: {}: {w}", o.source.display());
+                }
             }
             Err(e) => println!("  ✕ {e}"),
         }
     }
+    let warned: usize = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|o| o.warnings.len())
+        .sum();
     println!(
         "{ok} of {} exported in {:.1} s",
         results.len(),
         t0.elapsed().as_secs_f32()
     );
+    if warned > 0 {
+        eprintln!("{warned} export warning(s): some exports fell short of the source or settings");
+    }
     if ok != results.len() {
         std::process::exit(1);
     }

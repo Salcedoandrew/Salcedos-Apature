@@ -713,6 +713,10 @@ pub struct App {
     pub meta_clip: Option<(Marks, apature_metadata::Iptc)>,
     /// Items awaiting confirmation to go to the Trash.
     pub trash_dialog: Option<Vec<usize>>,
+    /// Send-after-export delivery held for confirmation because the export
+    /// finished with warnings: (preset name, warnings). Auto-send never
+    /// fires on a warned export without this explicit confirmation.
+    pub export_send_confirm: Option<(String, Vec<String>)>,
     pub copy_dialog: Option<CopyDialog>,
     /// Help › Report a Bug…. While it is open, menu keys never reach the
     /// photos (see `update`).
@@ -1008,6 +1012,7 @@ impl App {
             rename_dialog: None,
             meta_clip: None,
             trash_dialog: None,
+            export_send_confirm: None,
             copy_dialog: None,
             bug_dialog: None,
             copy_running: None,
@@ -1728,6 +1733,14 @@ impl App {
         }
     }
 
+    /// The user confirmed sending an export that finished with warnings.
+    fn export_send_confirm(&mut self) {
+        let Some((name, _warnings)) = self.export_send_confirm.take() else {
+            return;
+        };
+        self.start_delivery(&name);
+    }
+
     fn trash_confirm(&mut self) {
         let Some(targets) = self.trash_dialog.take() else {
             return;
@@ -1880,6 +1893,14 @@ impl App {
                             Ok(o) => {
                                 r.ok += 1;
                                 r.bytes += o.bytes;
+                                let name = o
+                                    .out
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                for w in &o.warnings {
+                                    r.warnings.push(format!("{name}: {w}"));
+                                }
                                 r.outs[index] = Some(o.out);
                                 r.statuses[index] = EStatus::Done;
                             }
@@ -1896,11 +1917,12 @@ impl App {
                         r.done_since = Some(Instant::now());
                         let errors: Vec<String> = r.errors.iter().flatten().cloned().collect();
                         let outs: Vec<PathBuf> = r.outs.iter().flatten().cloned().collect();
-                        Some((r.ok, r.failed, r.dest.clone(), errors, outs))
+                        let warnings = r.warnings.clone();
+                        Some((r.ok, r.failed, r.dest.clone(), errors, outs, warnings))
                     }
                 }
             };
-            if let Some((ok, failed, dest, errors, outs)) = finished {
+            if let Some((ok, failed, dest, errors, outs, warnings)) = finished {
                 self.deliver.last_outputs = outs;
                 self.deliver.source_of = self
                     .export
@@ -1912,12 +1934,25 @@ impl App {
                             .map(|it| (out.clone(), it.path().to_path_buf()))
                     })
                     .collect();
+                let has_warnings = !warnings.is_empty();
                 if failed == 0 && !self.deliver.last_outputs.is_empty() {
                     if let Some(name) = self.prefs.send_after_export.clone() {
-                        self.start_delivery(&name);
+                        if has_warnings {
+                            // A warned export is not what was asked for; the
+                            // send waits for explicit confirmation.
+                            self.export_send_confirm = Some((name, warnings.clone()));
+                        } else {
+                            self.start_delivery(&name);
+                        }
                     }
                 }
-                self.status = if failed == 0 {
+                self.status = if failed == 0 && has_warnings {
+                    format!(
+                        "Export complete with {} warning(s): {ok} JPEG{} written",
+                        warnings.len(),
+                        if ok == 1 { "" } else { "s" }
+                    )
+                } else if failed == 0 {
                     format!(
                         "Export complete: {ok} JPEG{}",
                         if ok == 1 { "" } else { "s" }
@@ -1925,9 +1960,24 @@ impl App {
                 } else {
                     format!("Export finished with {failed} failed file(s)")
                 };
-                let msg = self.status.clone();
+                let msg = if has_warnings {
+                    let mut listed = warnings
+                        .iter()
+                        .take(8)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if warnings.len() > 8 {
+                        listed.push_str(&format!("\n… and {} more warnings", warnings.len() - 8));
+                    }
+                    format!("{}\n{listed}", self.status)
+                } else {
+                    self.status.clone()
+                };
                 self.toast(
-                    if failed == 0 {
+                    if failed == 0 && has_warnings {
+                        ui::toasts::Kind::Warn
+                    } else if failed == 0 {
                         ui::toasts::Kind::Info
                     } else {
                         ui::toasts::Kind::Error
@@ -1938,6 +1988,9 @@ impl App {
                     eprintln!("export-run: {ok} ok, {failed} failed");
                     for e in &errors {
                         eprintln!("export-run: {e}");
+                    }
+                    for w in &warnings {
+                        eprintln!("export-run: warning: {w}");
                     }
                     self.finish_headless_run();
                 } else if failed == 0 && self.prefs.export.open_after {
@@ -3613,6 +3666,7 @@ impl App {
         let dialog = self.bug_dialog.is_some()
             || self.rename_dialog.is_some()
             || self.trash_dialog.is_some()
+            || self.export_send_confirm.is_some()
             || self.copy_dialog.is_some()
             || self.extract_dialog.is_some()
             || self.settings_open
@@ -5137,10 +5191,12 @@ impl App {
                 }
             }
             Command::TrashConfirm => self.trash_confirm(),
+            Command::ExportSendConfirm => self.export_send_confirm(),
             Command::CloseDialog => {
                 self.bug_dialog = None;
                 self.rename_dialog = None;
                 self.trash_dialog = None;
+                self.export_send_confirm = None;
                 self.close_copy_dialog();
                 self.extract_dialog = None;
                 if self
@@ -5376,6 +5432,7 @@ impl App {
         if self.bug_dialog.is_some()
             || self.rename_dialog.is_some()
             || self.trash_dialog.is_some()
+            || self.export_send_confirm.is_some()
             || self.copy_dialog.is_some()
             || self.extract_dialog.is_some()
         {

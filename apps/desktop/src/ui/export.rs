@@ -282,12 +282,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
                 ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * frac, 6.0)), CornerRadius::same(3), t.accent);
                 ui.label(RichText::new(format!("{done} of {total} files · {} failed", r.failed)).size(12.0).color(t.text2));
                 if r.finished {
-                    let msg = if r.failed == 0 {
+                    let msg = if r.failed == 0 && !r.warnings.is_empty() {
+                        format!("{} JPEG{} written with {} warning{} · {:.1} MB in {:.1} s — some exports fell short of the source or the settings:", r.ok, if r.ok == 1 { "" } else { "s" }, r.warnings.len(), if r.warnings.len() == 1 { "" } else { "s" }, r.bytes as f64 / 1e6, r.done_since.map(|d| d.duration_since(r.started).as_secs_f32()).unwrap_or(0.0))
+                    } else if r.failed == 0 {
                         format!("{} JPEG{} written · {:.1} MB in {:.1} s", r.ok, if r.ok == 1 { "" } else { "s" }, r.bytes as f64 / 1e6, r.done_since.map(|d| d.duration_since(r.started).as_secs_f32()).unwrap_or(0.0))
                     } else {
                         format!("{} failed; nothing was overwritten. Fix the destination or the names and export again.", r.failed)
                     };
-                    ui.label(RichText::new(msg).size(13.0).color(if r.failed == 0 { t.text } else { t.reject }));
+                    ui.label(RichText::new(msg).size(13.0).color(if r.failed > 0 { t.reject } else if r.warnings.is_empty() { t.text } else { t.star }));
+                    for w in r.warnings.iter().take(8) {
+                        ui.label(RichText::new(format!("⚠ {w}")).monospace().size(10.5).color(t.star));
+                    }
+                    if r.warnings.len() > 8 {
+                        ui.label(RichText::new(format!("… and {} more warnings", r.warnings.len() - 8)).size(10.5).color(t.star));
+                    }
                     if ui.button("Open the exported folder").clicked() {
                         cmds.push(Command::ExportOpenResult);
                     }

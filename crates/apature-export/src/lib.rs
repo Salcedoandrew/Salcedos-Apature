@@ -182,6 +182,13 @@ pub struct Outcome {
     /// The sidecar's rotation and/or crop were applied.
     pub edited: bool,
     pub millis: u128,
+    /// Ways this export fell short of the source or the settings (unreadable
+    /// sidecar edits, a crop that could not be applied, a RAW decode that
+    /// fell back to the embedded preview, EXIF that could not be read, a
+    /// metadata block that was omitted). Empty means the export is exactly
+    /// what was asked for; non-empty must be shown to the user, and delivery
+    /// must not auto-send on it.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -395,6 +402,14 @@ pub fn system_decode_raw(_path: &Path, _long_side: u32) -> Result<Vec<u8>, Strin
     Err("system RAW decode is only available on macOS".into())
 }
 
+/// Record one export degradation: logged with the source path, and carried
+/// on the [`Outcome`] so the caller can show it instead of reporting a
+/// clean export.
+fn push_warning(warnings: &mut Vec<String>, src: &Path, msg: String) {
+    log::warn!("{}: {msg}", src.display());
+    warnings.push(msg);
+}
+
 /// Which file supplies the pixels, and whether it is a real JPEG (with its
 /// own EXIF/ICC) or a preview inside a RAW.
 fn pixel_source(item: &PhotoItem) -> Result<(PathBuf, bool), ExportError> {
@@ -443,13 +458,25 @@ fn export_raster(
 ) -> Result<Outcome, ExportError> {
     refuse_self_overwrite(item, out)?;
     let src_path = item.primary.path.clone();
+    let mut warnings: Vec<String> = Vec::new();
     let data = std::fs::read(&src_path).map_err(|e| ExportError::Io(src_path.clone(), e))?;
-    let summary = exif::from_bytes(&data).unwrap_or_default();
+    let summary = match exif::from_bytes(&data) {
+        Some(s) => s,
+        None => {
+            push_warning(
+                &mut warnings,
+                &src_path,
+                "no readable EXIF in the source; orientation assumed upright".into(),
+            );
+            ExifSummary::default()
+        }
+    };
     let edits = if settings.apply_edits {
         edits::read(&item.sidecar_path()).unwrap_or_else(|e| {
-            log::warn!(
-                "{}: sidecar edits unreadable ({e}); exporting unedited",
-                src_path.display()
+            push_warning(
+                &mut warnings,
+                &src_path,
+                format!("sidecar edits unreadable ({e}); exported unedited"),
             );
             edits::Edits::default()
         })
@@ -457,9 +484,11 @@ fn export_raster(
         edits::Edits::default()
     };
     if edits.straightened_crop {
-        log::warn!(
-            "{}: the sidecar's crop has a straighten angle Apature cannot apply; exporting uncropped",
-            src_path.display()
+        push_warning(
+            &mut warnings,
+            &src_path,
+            "the sidecar's crop has a straighten angle Apature cannot apply; exported uncropped"
+                .into(),
         );
     }
     // Deliberately not the 2048 px preview the contact sheet uses: an export
@@ -477,7 +506,7 @@ fn export_raster(
             Ok(packet) if !packet.trim().is_empty() => Some(packet.into_bytes()),
             Ok(_) => None,
             Err(e) => {
-                log::warn!("{}: XMP not written: {e}", src_path.display());
+                push_warning(&mut warnings, &src_path, format!("XMP not written: {e}"));
                 None
             }
         }
@@ -512,7 +541,14 @@ fn export_raster(
         }
         RasterFormat::Tiff => {
             let exif = settings.keep_exif.then_some(&summary);
-            let file = encode_tiff(img, &src_path, exif, xmp.as_deref(), iim.as_deref())?;
+            let file = encode_tiff(
+                img,
+                &src_path,
+                exif,
+                xmp.as_deref(),
+                iim.as_deref(),
+                &mut warnings,
+            )?;
             (file, settings.keep_exif)
         }
     };
@@ -551,6 +587,7 @@ fn export_raster(
         },
         edited: edits.is_edited(),
         millis: t0.elapsed().as_millis(),
+        warnings,
     })
 }
 
@@ -730,28 +767,41 @@ fn encode_tiff(
     summary: Option<&ExifSummary>,
     xmp: Option<&[u8]>,
     iim: Option<&[u8]>,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<u8>, ExportError> {
     use image::DynamicImage as D;
     use tiff::encoder::colortype;
     match img {
-        D::ImageLuma8(b) => tiff_buffer::<colortype::Gray8, _>(b, src, summary, xmp, iim),
-        D::ImageLuma16(b) => tiff_buffer::<colortype::Gray16, _>(b, src, summary, xmp, iim),
-        D::ImageRgb8(b) => tiff_buffer::<colortype::RGB8, _>(b, src, summary, xmp, iim),
-        D::ImageRgb16(b) => tiff_buffer::<colortype::RGB16, _>(b, src, summary, xmp, iim),
-        D::ImageRgba8(b) => tiff_buffer::<colortype::RGBA8, _>(b, src, summary, xmp, iim),
-        D::ImageRgba16(b) => tiff_buffer::<colortype::RGBA16, _>(b, src, summary, xmp, iim),
-        // TIFF has no gray+alpha colour type here: carry both channels as RGBA.
-        D::ImageLumaA8(b) => {
-            tiff_buffer::<colortype::RGBA8, _>(D::ImageLumaA8(b).to_rgba8(), src, summary, xmp, iim)
+        D::ImageLuma8(b) => tiff_buffer::<colortype::Gray8, _>(b, src, summary, xmp, iim, warnings),
+        D::ImageLuma16(b) => {
+            tiff_buffer::<colortype::Gray16, _>(b, src, summary, xmp, iim, warnings)
         }
+        D::ImageRgb8(b) => tiff_buffer::<colortype::RGB8, _>(b, src, summary, xmp, iim, warnings),
+        D::ImageRgb16(b) => tiff_buffer::<colortype::RGB16, _>(b, src, summary, xmp, iim, warnings),
+        D::ImageRgba8(b) => tiff_buffer::<colortype::RGBA8, _>(b, src, summary, xmp, iim, warnings),
+        D::ImageRgba16(b) => {
+            tiff_buffer::<colortype::RGBA16, _>(b, src, summary, xmp, iim, warnings)
+        }
+        // TIFF has no gray+alpha colour type here: carry both channels as RGBA.
+        D::ImageLumaA8(b) => tiff_buffer::<colortype::RGBA8, _>(
+            D::ImageLumaA8(b).to_rgba8(),
+            src,
+            summary,
+            xmp,
+            iim,
+            warnings,
+        ),
         D::ImageLumaA16(b) => tiff_buffer::<colortype::RGBA16, _>(
             D::ImageLumaA16(b).to_rgba16(),
             src,
             summary,
             xmp,
             iim,
+            warnings,
         ),
-        other => tiff_buffer::<colortype::RGBA16, _>(other.to_rgba16(), src, summary, xmp, iim),
+        other => {
+            tiff_buffer::<colortype::RGBA16, _>(other.to_rgba16(), src, summary, xmp, iim, warnings)
+        }
     }
 }
 
@@ -761,6 +811,7 @@ fn tiff_buffer<C, P>(
     summary: Option<&ExifSummary>,
     xmp: Option<&[u8]>,
     iim: Option<&[u8]>,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<u8>, ExportError>
 where
     C: tiff::encoder::colortype::ColorType,
@@ -778,25 +829,30 @@ where
         Some(s) => match tiff.extra_directory() {
             Ok(mut dir) => {
                 let mut wrote = false;
+                let mut tag_failed = false;
+                let mut tag = |ok: bool| {
+                    wrote |= ok;
+                    tag_failed |= !ok;
+                };
                 if let Some(v) = s.make.as_deref() {
-                    wrote |= dir.write_tag(Tag::Make, v).is_ok();
+                    tag(dir.write_tag(Tag::Make, v).is_ok());
                 }
                 if let Some(v) = s.model.as_deref() {
-                    wrote |= dir.write_tag(Tag::Model, v).is_ok();
+                    tag(dir.write_tag(Tag::Model, v).is_ok());
                 }
                 if let Some(v) = s.lens.as_deref() {
-                    wrote |= dir.write_tag(Tag::Unknown(0xA434), v).is_ok();
+                    tag(dir.write_tag(Tag::Unknown(0xA434), v).is_ok());
                 }
                 if let Some(v) = s.date_time_original.as_deref() {
-                    wrote |= dir.write_tag(Tag::Unknown(0x9003), v).is_ok();
+                    tag(dir.write_tag(Tag::Unknown(0x9003), v).is_ok());
                 }
                 if let Some((n, d)) = s.exposure_time {
-                    wrote |= dir
+                    tag(dir
                         .write_tag(Tag::Unknown(0x829A), tiff::encoder::Rational { n, d })
-                        .is_ok();
+                        .is_ok());
                 }
                 if let Some(v) = s.f_number {
-                    wrote |= dir
+                    tag(dir
                         .write_tag(
                             Tag::Unknown(0x829D),
                             tiff::encoder::Rational {
@@ -804,15 +860,15 @@ where
                                 d: 10,
                             },
                         )
-                        .is_ok();
+                        .is_ok());
                 }
                 if let Some(v) = s.iso {
-                    wrote |= dir
+                    tag(dir
                         .write_tag(Tag::Unknown(0x8827), v.min(u16::MAX as u32) as u16)
-                        .is_ok();
+                        .is_ok());
                 }
                 if let Some(v) = s.focal_length_mm {
-                    wrote |= dir
+                    tag(dir
                         .write_tag(
                             Tag::Unknown(0x920A),
                             tiff::encoder::Rational {
@@ -820,26 +876,34 @@ where
                                 d: 10,
                             },
                         )
-                        .is_ok();
+                        .is_ok());
                 }
-                wrote |= dir.write_tag(Tag::Software, "Apature").is_ok();
-                wrote |= dir.write_tag(Tag::Unknown(0xA002), buf.width()).is_ok();
-                wrote |= dir.write_tag(Tag::Unknown(0xA003), buf.height()).is_ok();
+                tag(dir.write_tag(Tag::Software, "Apature").is_ok());
+                tag(dir.write_tag(Tag::Unknown(0xA002), buf.width()).is_ok());
+                tag(dir.write_tag(Tag::Unknown(0xA003), buf.height()).is_ok());
+                if tag_failed && wrote {
+                    push_warning(warnings, src, "some EXIF tags could not be written".into());
+                }
                 if !wrote {
                     let _ = dir.finish();
+                    push_warning(
+                        warnings,
+                        src,
+                        "EXIF directory not written: no EXIF tag could be written".into(),
+                    );
                     None
                 } else {
                     match dir.finish_with_offsets() {
                         Ok(ptr) => Some(ptr),
                         Err(e) => {
-                            log::warn!("{}: EXIF directory not written: {e}", src.display());
+                            push_warning(warnings, src, format!("EXIF directory not written: {e}"));
                             None
                         }
                     }
                 }
             }
             Err(e) => {
-                log::warn!("{}: EXIF directory not started: {e}", src.display());
+                push_warning(warnings, src, format!("EXIF directory not started: {e}"));
                 None
             }
         },
@@ -854,17 +918,17 @@ where
             .encoder()
             .write_tag(Tag::ExifDirectory, ptr.pointer.0 as u32)
         {
-            log::warn!("{}: EXIF pointer not written: {e}", src.display());
+            push_warning(warnings, src, format!("EXIF pointer not written: {e}"));
         }
     }
     if let Some(packet) = xmp {
         if let Err(e) = image.encoder().write_tag(Tag::Unknown(700), packet) {
-            log::warn!("{}: XMP tag not written: {e}", src.display());
+            push_warning(warnings, src, format!("XMP tag not written: {e}"));
         }
     }
     if let Some(datasets) = iim {
         if let Err(e) = image.encoder().write_tag(Tag::Unknown(33723), datasets) {
-            log::warn!("{}: IPTC tag not written: {e}", src.display());
+            push_warning(warnings, src, format!("IPTC tag not written: {e}"));
         }
     }
     image
@@ -952,12 +1016,14 @@ pub fn export(
     } else {
         PixelSource::EmbeddedPreview
     };
+    let mut warnings: Vec<String> = Vec::new();
     let mut data = std::fs::read(&src_path).map_err(|e| ExportError::Io(src_path.clone(), e))?;
     let edits = if settings.apply_edits {
         edits::read(&item.sidecar_path()).unwrap_or_else(|e| {
-            log::warn!(
-                "{}: sidecar edits unreadable ({e}); exporting unedited",
-                src_path.display()
+            push_warning(
+                &mut warnings,
+                &src_path,
+                format!("sidecar edits unreadable ({e}); exported unedited"),
             );
             edits::Edits::default()
         })
@@ -965,9 +1031,11 @@ pub fn export(
         edits::Edits::default()
     };
     if edits.straightened_crop {
-        log::warn!(
-            "{}: the sidecar's crop has a straighten angle Apature cannot apply; exporting uncropped",
-            src_path.display()
+        push_warning(
+            &mut warnings,
+            &src_path,
+            "the sidecar's crop has a straighten angle Apature cannot apply; exported uncropped"
+                .into(),
         );
     }
     // A crop keeps only part of the frame, so decode (or render) enough
@@ -984,8 +1052,20 @@ pub fn export(
     // a system decode replaces `data` with the render, whose summary
     // alone can't always supply it (see `file_orientation` below).
     let mut raw_orientation = 1;
+    let mut exif_unreadable_warned = false;
     if !is_jpeg && settings.raw == RawPixels::SystemDecode {
-        raw_orientation = exif::from_bytes(&data).map(|s| s.orientation).unwrap_or(1);
+        raw_orientation = match exif::from_bytes(&data) {
+            Some(s) => s.orientation,
+            None => {
+                exif_unreadable_warned = true;
+                push_warning(
+                    &mut warnings,
+                    &src_path,
+                    "RAW EXIF unreadable; orientation assumed upright".into(),
+                );
+                1
+            }
+        };
         match system_decode_raw(&src_path, target.unwrap_or(0)) {
             Ok(rendered) => {
                 data = rendered;
@@ -993,7 +1073,11 @@ pub fn export(
                 pixels = PixelSource::SystemRawDecode;
             }
             Err(e) => {
-                log::warn!("{}: {e}; using the embedded preview", src_path.display());
+                push_warning(
+                    &mut warnings,
+                    &src_path,
+                    format!("{e}; used the embedded preview instead of a full RAW decode"),
+                );
             }
         }
     }
@@ -1009,7 +1093,19 @@ pub fn export(
     // Parse the summary from the bytes already loaded: `exif::read` would
     // map the file and run this same parser over it, a second full read
     // of a file `data` already holds (the source, or the system render).
-    let summary = exif::from_bytes(&data).unwrap_or_default();
+    let summary = match exif::from_bytes(&data) {
+        Some(s) => s,
+        None => {
+            if !exif_unreadable_warned {
+                push_warning(
+                    &mut warnings,
+                    &src_path,
+                    "no readable EXIF in the source; orientation assumed upright".into(),
+                );
+            }
+            ExifSummary::default()
+        }
+    };
     let mut img =
         decode_jpeg(jpeg_bytes, target).map_err(|e| ExportError::Decode(src_path.clone(), e))?;
     // The crop is in the stored frame, so it comes before the rotation. A
@@ -1082,9 +1178,11 @@ pub fn export(
                     segs.push(app1(b"Exif\0\0", &block)?);
                     exif_source = ExifSource::Copied;
                 } else {
-                    log::warn!(
-                        "{}: copied EXIF could not be patched for the export; writing a minimal block instead",
-                        src_path.display()
+                    push_warning(
+                        &mut warnings,
+                        &src_path,
+                        "copied EXIF could not be patched for the export; wrote a minimal EXIF block instead"
+                            .into(),
                     );
                     segs.push(app1(b"Exif\0\0", &minimal())?);
                     exif_source = ExifSource::Minimal;
@@ -1174,6 +1272,7 @@ pub fn export(
         exif: exif_source,
         edited: edits.is_edited(),
         millis: t0.elapsed().as_millis(),
+        warnings,
     })
 }
 
@@ -1226,6 +1325,11 @@ mod tests {
             ExifSource::Minimal,
             "an unpatchable copied block must not be used"
         );
+        assert!(
+            o.warnings.iter().any(|w| w.contains("minimal EXIF block")),
+            "the fallback must be reported, not silent: {:?}",
+            o.warnings
+        );
         let got = std::fs::read(&out).unwrap();
         assert_eq!(
             exif::from_bytes(&got).unwrap().orientation,
@@ -1233,6 +1337,217 @@ mod tests {
             "the exported pixels are upright, so the tag must say so"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const STRAIGHTENED_XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    crs:HasCrop="True"
+    crs:CropTop="0.1"
+    crs:CropLeft="0.2"
+    crs:CropBottom="0.9"
+    crs:CropRight="0.8"
+    crs:CropAngle="2.5"/>
+ </rdf:RDF>
+</x:xmpmeta>"#;
+
+    #[test]
+    fn unreadable_sidecar_edits_warn_on_jpeg_and_raster_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // JPEG path.
+        let src = dir.path().join("DSC_0001.jpg");
+        half_and_half(&src);
+        let item = item_for(&src);
+        // A directory where the sidecar belongs: reading it fails outright.
+        std::fs::create_dir(item.sidecar_path()).unwrap();
+        let out = dir.path().join("out.jpg");
+        let o = export(&item, &Iptc::default(), &Settings::default(), &out).unwrap();
+        assert!(
+            o.warnings
+                .iter()
+                .any(|w| w.contains("sidecar edits unreadable")),
+            "{:?}",
+            o.warnings
+        );
+        assert!(!o.edited, "the export really is unedited");
+        // Raster path.
+        let png = dir.path().join("shot.png");
+        image::RgbImage::from_fn(20, 10, |_, _| image::Rgb([9, 9, 9]))
+            .save(&png)
+            .unwrap();
+        let item = item_of_kind(&png, Kind::Png);
+        std::fs::create_dir(item.sidecar_path()).unwrap();
+        let out = dir.path().join("out.png");
+        let o = export(&item, &Iptc::default(), &Settings::default(), &out).unwrap();
+        assert!(
+            o.warnings
+                .iter()
+                .any(|w| w.contains("sidecar edits unreadable")),
+            "{:?}",
+            o.warnings
+        );
+    }
+
+    #[test]
+    fn a_straightened_crop_warns_on_jpeg_and_raster_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("DSC_0001.jpg");
+        half_and_half(&src);
+        let item = item_for(&src);
+        std::fs::write(item.sidecar_path(), STRAIGHTENED_XMP).unwrap();
+        let out = dir.path().join("out.jpg");
+        let o = export(&item, &Iptc::default(), &Settings::default(), &out).unwrap();
+        assert!(
+            o.warnings.iter().any(|w| w.contains("straighten angle")),
+            "{:?}",
+            o.warnings
+        );
+        assert_eq!((o.width, o.height), (400, 200), "exported uncropped");
+
+        let png = dir.path().join("shot.png");
+        image::RgbImage::from_fn(20, 10, |_, _| image::Rgb([9, 9, 9]))
+            .save(&png)
+            .unwrap();
+        let item = item_of_kind(&png, Kind::Png);
+        std::fs::write(item.sidecar_path(), STRAIGHTENED_XMP).unwrap();
+        let out = dir.path().join("out.png");
+        let o = export(&item, &Iptc::default(), &Settings::default(), &out).unwrap();
+        assert!(
+            o.warnings.iter().any(|w| w.contains("straighten angle")),
+            "{:?}",
+            o.warnings
+        );
+        assert_eq!((o.width, o.height), (20, 10), "exported uncropped");
+    }
+
+    #[test]
+    fn a_failed_raw_decode_falls_back_to_the_embedded_preview_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpg = dir.path().join("preview.jpg");
+        half_and_half(&jpg);
+        let jpeg = std::fs::read(&jpg).unwrap();
+        // A TIFF-based "RAW" no system decoder will accept, carrying a real
+        // preview at its JPEGInterchangeFormat pointer.
+        let src = dir.path().join("DSC_0001.NEF");
+        let payload_off = 200usize;
+        let raw = apature_core::tiff::testutil::build_le(
+            &[
+                (
+                    apature_core::tiff::tag::JPEG_INTERCHANGE_FORMAT,
+                    4,
+                    1,
+                    (payload_off as u32).to_le_bytes(),
+                ),
+                (
+                    apature_core::tiff::tag::JPEG_INTERCHANGE_FORMAT_LENGTH,
+                    4,
+                    1,
+                    (jpeg.len() as u32).to_le_bytes(),
+                ),
+            ],
+            &jpeg,
+            payload_off,
+        );
+        std::fs::write(&src, raw).unwrap();
+        let item = item_of_kind(&src, Kind::Raw);
+        let out = dir.path().join("out.jpg");
+        let o = export(
+            &item,
+            &Iptc::default(),
+            &Settings {
+                raw: RawPixels::SystemDecode,
+                ..Default::default()
+            },
+            &out,
+        )
+        .unwrap();
+        assert_eq!(o.pixels, PixelSource::EmbeddedPreview);
+        assert!(
+            o.warnings.iter().any(|w| w.contains("embedded preview")),
+            "{:?}",
+            o.warnings
+        );
+    }
+
+    #[test]
+    fn unreadable_exif_warns_and_a_clean_export_has_no_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        // No EXIF at all: orientation is assumed, and that is reported.
+        let src = dir.path().join("DSC_0001.jpg");
+        half_and_half(&src);
+        let out = dir.path().join("out.jpg");
+        let o = export(
+            &item_for(&src),
+            &Iptc::default(),
+            &Settings::default(),
+            &out,
+        )
+        .unwrap();
+        assert!(
+            o.warnings.iter().any(|w| w.contains("no readable EXIF")),
+            "{:?}",
+            o.warnings
+        );
+        // The same pixels with a readable, patchable EXIF block: no warnings.
+        let bytes = std::fs::read(&src).unwrap();
+        let seg = app1(b"Exif\0\0", &exif_write::orientation_only(1)).unwrap();
+        std::fs::write(&src, splice_after_app0(&bytes, &[seg])).unwrap();
+        let out2 = dir.path().join("out2.jpg");
+        let o = export(
+            &item_for(&src),
+            &Iptc::default(),
+            &Settings::default(),
+            &out2,
+        )
+        .unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        // Raster path: a PNG without EXIF warns the same way.
+        let png = dir.path().join("shot.png");
+        image::RgbImage::from_fn(20, 10, |_, _| image::Rgb([9, 9, 9]))
+            .save(&png)
+            .unwrap();
+        let out3 = dir.path().join("out3.png");
+        let o = export(
+            &item_of_kind(&png, Kind::Png),
+            &Iptc::default(),
+            &Settings::default(),
+            &out3,
+        )
+        .unwrap();
+        assert!(
+            o.warnings.iter().any(|w| w.contains("no readable EXIF")),
+            "{:?}",
+            o.warnings
+        );
+    }
+
+    #[test]
+    fn tiff_metadata_writes_without_warnings_when_every_block_lands() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(8, 4, |_, _| {
+            image::Rgb([1, 2, 3])
+        }));
+        let summary = ExifSummary {
+            make: Some("Canon".into()),
+            model: Some("EOS R6".into()),
+            orientation: 1,
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        let bytes = encode_tiff(
+            img,
+            Path::new("shot.tif"),
+            Some(&summary),
+            Some(b"<x:xmpmeta/>"),
+            Some(b"iptc-bytes"),
+            &mut warnings,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*"),
+            "a real TIFF came out"
+        );
     }
 
     #[test]
