@@ -111,6 +111,8 @@ pub enum Command {
     RenameApply,
     MoveToTrash,
     TrashConfirm,
+    /// Export finished with warnings: confirm the send-after-export delivery.
+    ExportSendConfirm,
     /// Copy Photos…: open the dialog, choose the folder, start, cancel,
     /// show the copies in Finder.
     CopyPhotos,

@@ -11,6 +11,9 @@ All notable, user-visible changes. Versions follow semantic versioning;
 - An orientation fix that cannot be patched into a JPEG now falls back to a fresh metadata block with a warning, and an XMP packet that is not valid UTF-8 stops the write instead of being silently replaced.
 - Folder delivery no longer follows a planted symlink at its temporary path, and the marking worker survives a bad job instead of dying quietly with marks stuck pending.
 - Ingest now reports when a copy only partly synced to disk instead of calling it a full success, the already-copied record is far harder for two different photos to collide on, an extreme crop no longer crashes, and an FTP server refusing binary mode now fails the delivery instead of corrupting it silently.
+- A folder scan that could not read part of the tree no longer reports a clean, verified ingest: the unreadable parts are listed as warnings, the run is marked not fully verified, and the completion summary says so.
+- A companion file (such as a WAV or XMP sidecar) that exists but cannot be checked is now recorded as skipped with a reason, and its photo is not marked as already copied, so it is offered again next run instead of vanishing silently.
+- Exports that had to fall back partway — unreadable edits, a crop that could not be applied, a RAW file that fell back to its preview, metadata that could not be written — now list each fallback as a warning, and sending after export waits for confirmation when warnings exist instead of delivering a quietly degraded file.
 
 ## [0.2.2] — 2026-12-06
 

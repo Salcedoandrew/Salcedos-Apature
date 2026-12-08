@@ -185,6 +185,37 @@ pub fn show(app: &mut App, ctx: &egui::Context, t: &Theme) {
         }
     }
 
+    if let Some((name, warnings)) = app.export_send_confirm.clone() {
+        let modal = egui::Modal::new(egui::Id::new("export-send-confirm")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.spacing_mut().item_spacing.y = S2;
+            ui.label(RichText::new("Send this export anyway?").size(16.0).strong());
+            ui.label(RichText::new(format!("The export finished with {} warning{} — some files fell short of the source or the settings. Sending to “{name}” is held until you confirm.", warnings.len(), if warnings.len() == 1 { "" } else { "s" })).size(11.5).color(t.text2));
+            egui::ScrollArea::vertical().max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
+                for w in warnings.iter().take(20) {
+                    ui.label(RichText::new(format!("⚠ {w}")).monospace().size(10.5).color(t.star));
+                }
+                if warnings.len() > 20 {
+                    ui.label(RichText::new(format!("… and {} more warnings", warnings.len() - 20)).size(10.5).color(t.muted));
+                }
+            });
+            ui.add_space(S4);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("Send anyway").strong())).clicked() {
+                        cmds.push(Command::ExportSendConfirm);
+                    }
+                    if ui.button("Don't send").clicked() {
+                        cmds.push(Command::CloseDialog);
+                    }
+                });
+            });
+        });
+        if modal.should_close() {
+            cmds.push(Command::CloseDialog);
+        }
+    }
+
     for c in cmds {
         app.dispatch(ctx, c);
     }

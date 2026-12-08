@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
@@ -19,9 +19,18 @@ pub enum ScanError {
     Walk(#[from] walkdir::Error),
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ScanResult {
+    pub items: Vec<PhotoItem>,
+    /// Non-fatal errors encountered during the walk (e.g. an unreadable
+    /// subfolder). When non-empty, `items` is only a partial listing.
+    pub warnings: Vec<String>,
+}
+
 /// Scan a folder and return photo items sorted by file name, with RAW+JPEG
-/// pairs merged. Hidden files and files with unknown extensions are skipped.
-pub fn scan(dir: &Path, opts: &ScanOptions) -> Result<Vec<PhotoItem>, ScanError> {
+/// pairs merged, alongside any non-fatal walk warnings. Hidden files and
+/// files with unknown extensions are skipped.
+pub fn scan(dir: &Path, opts: &ScanOptions) -> Result<ScanResult, ScanError> {
     if !dir.is_dir() {
         return Err(ScanError::NotADirectory(dir.to_path_buf()));
     }
@@ -32,11 +41,15 @@ pub fn scan(dir: &Path, opts: &ScanOptions) -> Result<Vec<PhotoItem>, ScanError>
     // The sidecar names per directory, collected from this same walk: one
     // listing per directory, so `sidecar_path` never has to list one again.
     let mut sidecars: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let mut warnings: Vec<String> = Vec::new();
+    // Directories where WalkDir reported an error, so we never publish a
+    // partial sidecar listing as authoritative.
+    let mut failed_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
     // Hidden directories (.Trashes, .Spotlight-V100, .fseventsd on a card) are
     // skipped before descent: macOS refuses to read some of them, and a
     // permission error there must not abort the whole scan. Any other
-    // unreadable entry is skipped too, never fatal.
+    // unreadable entry is recorded in `warnings` and skipped, never fatal.
     let walker = WalkDir::new(dir)
         .max_depth(depth)
         .follow_links(false)
@@ -47,12 +60,22 @@ pub fn scan(dir: &Path, opts: &ScanOptions) -> Result<Vec<PhotoItem>, ScanError>
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
-                log::warn!(
-                    "scan: skipping {}: {err}",
-                    err.path()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                );
+                let path = err.path().map(Path::to_path_buf);
+                let msg = match &path {
+                    Some(p) => format!("cannot read {}: {err}", p.display()),
+                    None => format!("scan error: {err}"),
+                };
+                log::warn!("scan: skipping {msg}");
+                warnings.push(msg);
+                if let Some(p) = path {
+                    let is_dir = p.is_dir();
+                    failed_dirs.insert(p.clone());
+                    if !is_dir {
+                        if let Some(parent) = p.parent() {
+                            failed_dirs.insert(parent.to_path_buf());
+                        }
+                    }
+                }
                 continue;
             }
         };
@@ -111,10 +134,16 @@ pub fn scan(dir: &Path, opts: &ScanOptions) -> Result<Vec<PhotoItem>, ScanError>
             .push(variant);
     }
 
-    // Publish the listings: this scan is what rebuilds an entry, and a
-    // directory with no sidecars clears the one it had.
+    // Publish the listings only for directories whose walk completed cleanly:
+    // any directory with a walk error drops any cached listing instead of
+    // publishing a partial one as authoritative.
+    for dir in &failed_dirs {
+        crate::sidecars::forget_dir(dir);
+    }
     for (dir, names) in &sidecars {
-        crate::sidecars::note_dir(dir, names);
+        if !failed_dirs.contains(dir) {
+            crate::sidecars::note_dir(dir, names);
+        }
     }
 
     let mut items = Vec::with_capacity(groups.len());
@@ -150,7 +179,7 @@ pub fn scan(dir: &Path, opts: &ScanOptions) -> Result<Vec<PhotoItem>, ScanError>
     for (i, item) in items.iter_mut().enumerate() {
         item.id = i;
     }
-    Ok(items)
+    Ok(ScanResult { items, warnings })
 }
 
 #[cfg(test)]
@@ -171,7 +200,7 @@ mod tests {
         ] {
             fs::write(dir.path().join(name), b"x").unwrap();
         }
-        let items = scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = scan(dir.path(), &ScanOptions::default()).unwrap().items;
         let names: Vec<_> = items.iter().map(|i| i.display_name()).collect();
         assert_eq!(names, vec!["DSC_0001.NEF", "DSC_0002.JPG", "dsc_0003.nef"]);
         assert!(items[0].is_pair());
@@ -187,7 +216,7 @@ mod tests {
         // has on disk, on the next scan: nothing watches the folder, so a
         // scan is what rebuilds a directory's listing.
         fs::write(dir.path().join("DSC_0001.xmp"), b"x").unwrap();
-        let items = scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = scan(dir.path(), &ScanOptions::default()).unwrap().items;
         assert_eq!(items[0].sidecar_path(), dir.path().join("DSC_0001.xmp"));
         assert_eq!(
             items.iter().map(|i| i.id).collect::<Vec<_>>(),
@@ -201,7 +230,7 @@ mod tests {
         for name in ["a.tif", "b.TIFF", "c.png", "d.xmp", "e.txt", "f.mp4"] {
             fs::write(dir.path().join(name), b"x").unwrap();
         }
-        let items = scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = scan(dir.path(), &ScanOptions::default()).unwrap().items;
         let names: Vec<_> = items.iter().map(|i| i.display_name()).collect();
         assert_eq!(names, vec!["a.tif", "b.TIFF", "c.png"]);
         assert!(items.iter().all(|i| i.primary.kind.is_displayable_image()));
@@ -213,10 +242,17 @@ mod tests {
         fs::create_dir(dir.path().join("sub")).unwrap();
         fs::write(dir.path().join("a.jpg"), b"x").unwrap();
         fs::write(dir.path().join("sub/b.jpg"), b"x").unwrap();
-        assert_eq!(scan(dir.path(), &ScanOptions::default()).unwrap().len(), 1);
+        assert_eq!(
+            scan(dir.path(), &ScanOptions::default())
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
         assert_eq!(
             scan(dir.path(), &ScanOptions { recursive: true })
                 .unwrap()
+                .items
                 .len(),
             2
         );
@@ -235,7 +271,7 @@ mod tests {
         fs::write(dir.join("DSC_0002.JPG"), b"x").unwrap();
         fs::write(dir.join("DSC_0002.XMP"), b"x").unwrap();
         fs::write(dir.join("DSC_0003.jpg"), b"x").unwrap();
-        let items = scan(&dir, &ScanOptions::default()).unwrap();
+        let items = scan(&dir, &ScanOptions::default()).unwrap().items;
         assert_eq!(items[0].sidecar_path(), dir.join("DSC_0001.xmp"));
         assert_eq!(items[1].sidecar_path(), dir.join("DSC_0002.XMP"));
         assert!(items[0].has_sidecar() && items[1].has_sidecar());
@@ -258,7 +294,7 @@ mod tests {
     fn a_sidecar_we_write_is_known_without_a_rescan() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("DSC_0007.NEF"), b"x").unwrap();
-        let items = scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = scan(dir.path(), &ScanOptions::default()).unwrap().items;
         assert!(!items[0].has_sidecar());
         let sc = items[0].sidecar_path();
         assert_eq!(sc, dir.path().join("DSC_0007.XMP"));
@@ -284,7 +320,7 @@ mod tests {
         for name in ["IMG_0001.CR3", "IMG_0002.CR3"] {
             fs::write(dir.join(name), b"x").unwrap();
         }
-        let items = scan(&dir, &ScanOptions::default()).unwrap();
+        let items = scan(&dir, &ScanOptions::default()).unwrap().items;
         assert!(items.iter().all(|i| i.primary.size == Some(1)));
 
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o400)).unwrap();
@@ -303,7 +339,8 @@ mod tests {
             return;
         }
 
-        let items = scanned.expect("a listing-only volume still scans");
+        let scanned = scanned.expect("a listing-only volume still scans");
+        let items = scanned.items;
         assert_eq!(items.len(), 2, "the files are still listed");
         assert!(
             items.iter().all(|i| i.primary.size.is_none()),
@@ -319,8 +356,51 @@ mod tests {
     fn an_empty_file_has_a_known_zero_size() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("empty.jpg"), b"").unwrap();
-        let items = scan(dir.path(), &ScanOptions::default()).unwrap();
+        let items = scan(dir.path(), &ScanOptions::default()).unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].primary.size, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subfolder_produces_warnings_and_no_authoritative_sidecar_listing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("card");
+        let sub = dir.join("locked");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(dir.join("IMG_0001.JPG"), b"ok").unwrap();
+        fs::write(sub.join("IMG_0002.JPG"), b"hidden").unwrap();
+        fs::write(sub.join("IMG_0002.XMP"), b"<xmp/>").unwrap();
+
+        // Populate a cached listing first, then lock the subfolder and rescan.
+        let initial = scan(&dir, &ScanOptions { recursive: true }).unwrap();
+        assert!(initial.warnings.is_empty());
+        assert!(crate::sidecars::listed(&sub));
+
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::read_dir(&sub).is_err();
+        let scanned = scan(&dir, &ScanOptions { recursive: true });
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        if !denied {
+            eprintln!(
+                "skipping unreadable_subfolder_produces_warnings: \
+                 permission bits do not deny this user (elevated privileges?)"
+            );
+            return;
+        }
+
+        let res = scanned.expect("partial scan returns Ok with warnings");
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].display_name(), "IMG_0001.JPG");
+        assert!(
+            !res.warnings.is_empty(),
+            "walk error must be surfaced in warnings"
+        );
+        assert!(
+            !crate::sidecars::listed(&sub),
+            "unreadable subfolder must not keep or publish an authoritative sidecar listing"
+        );
     }
 }

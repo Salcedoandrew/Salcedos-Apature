@@ -42,8 +42,15 @@ pub enum FileOpError {
 pub fn item_files(item: &PhotoItem) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = item.variants().map(|x| x.path.clone()).collect();
     let sc = item.sidecar_path();
-    if sc.is_file() {
-        v.push(sc);
+    match std::fs::symlink_metadata(&sc) {
+        // A file, or a link (even a dangling one moves with its photo).
+        Ok(m) if m.is_file() || m.file_type().is_symlink() => v.push(sc),
+        Ok(_) => {}
+        // Absent: nothing to move. Any other error: we cannot tell, so act
+        // on the sidecar anyway and let the rename or trash report it rather
+        // than leaving it behind silently.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => v.push(sc),
     }
     v
 }

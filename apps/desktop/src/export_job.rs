@@ -48,6 +48,8 @@ pub struct Running {
     pub finished: bool,
     pub ok: usize,
     pub failed: usize,
+    /// Per-file export degradations ("name: warning"), flattened.
+    pub warnings: Vec<String>,
     pub bytes: u64,
     pub dest: PathBuf,
 }
@@ -137,6 +139,7 @@ impl ExportJobs {
             finished: false,
             ok: 0,
             failed: 0,
+            warnings: Vec::new(),
             bytes: 0,
             dest,
         }

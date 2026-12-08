@@ -461,7 +461,11 @@ fn cache_dir() -> Result<PathBuf> {
 
 fn scan(dir: &Path, recursive: bool) -> Result<()> {
     let t0 = Instant::now();
-    let items = apature_core::scan(dir, &ScanOptions { recursive })?;
+    let scan = apature_core::scan(dir, &ScanOptions { recursive })?;
+    for w in &scan.warnings {
+        eprintln!("warning: {w}");
+    }
+    let items = scan.items;
     let scheme = ColorClassScheme::default();
     for it in &items {
         let src = items::read(it);
@@ -576,7 +580,11 @@ fn bench(
             .ok();
     }
     let t0 = Instant::now();
-    let items = apature_core::scan(dir, &ScanOptions { recursive })?;
+    let scan = apature_core::scan(dir, &ScanOptions { recursive })?;
+    for w in &scan.warnings {
+        eprintln!("warning: {w}");
+    }
+    let items = scan.items;
     let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let cache = if use_cache {
         Some(ThumbCache::new(cache_dir()?)?)
@@ -675,7 +683,11 @@ fn item_for(file: &Path) -> Result<apature_core::PhotoItem> {
     let map = match cache.entry(dir.to_path_buf()) {
         Entry::Occupied(e) => e.into_mut(),
         Entry::Vacant(e) => {
-            let items = apature_core::scan(dir, &ScanOptions::default())?;
+            let scan = apature_core::scan(dir, &ScanOptions::default())?;
+            for w in &scan.warnings {
+                eprintln!("warning: {w}");
+            }
+            let items = scan.items;
             let mut map = HashMap::with_capacity(items.len());
             for it in items {
                 // First item with a stem wins, as the old linear find did.
@@ -750,6 +762,9 @@ fn ingest(
         plan.skipped.len(),
         plan.collisions.len()
     );
+    for w in &plan.warnings {
+        eprintln!("warning: {w}");
+    }
     for c in &plan.collisions {
         println!("  COLLISION {} — {}", c.destination.display(), c.reason);
     }
@@ -787,6 +802,11 @@ fn ingest(
         report.bytes_copied as f64 / 1e6,
         report.elapsed_secs
     );
+    if !report.scan_warnings.is_empty() {
+        for w in &report.scan_warnings {
+            eprintln!("warning: {w}");
+        }
+    }
     if let Some(e) = &report.ledger_error {
         eprintln!("warning: the ingest ledger could not be saved ({e}); \"only new\" may offer these photos again");
     }
@@ -981,7 +1001,10 @@ fn items_for_paths(paths: Vec<PathBuf>) -> Result<Vec<apature_core::PhotoItem>> 
     }
     for (dir, only) in dirs {
         let scanned = apature_core::scan(&dir, &apature_core::ScanOptions::default())?;
-        for it in scanned {
+        for w in &scanned.warnings {
+            eprintln!("warning: {w}");
+        }
+        for it in scanned.items {
             let wanted = match &only {
                 None => true,
                 Some(files) => it.variants().any(|v| files.iter().any(|f| f == &v.path)),
@@ -1149,15 +1172,26 @@ fn cmd_export(
                     o.exif,
                     o.millis
                 );
+                for w in &o.warnings {
+                    eprintln!("warning: {}: {w}", o.source.display());
+                }
             }
             Err(e) => println!("  ✕ {e}"),
         }
     }
+    let warned: usize = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|o| o.warnings.len())
+        .sum();
     println!(
         "{ok} of {} exported in {:.1} s",
         results.len(),
         t0.elapsed().as_secs_f32()
     );
+    if warned > 0 {
+        eprintln!("{warned} export warning(s): some exports fell short of the source or settings");
+    }
     if ok != results.len() {
         std::process::exit(1);
     }
