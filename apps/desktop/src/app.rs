@@ -484,6 +484,130 @@ fn local_stamp() -> String {
     )
 }
 
+/// Everything a folder load produces, computed off the UI thread.
+pub struct LoadedFolder {
+    pub items: Vec<PhotoItem>,
+    pub marks: Vec<Marks>,
+    pub conflicts: Vec<Vec<String>>,
+    pub exif: Vec<ExifState>,
+    pub warnings: Vec<String>,
+    pub scan_ms: f32,
+}
+
+/// How the cursor/selection are restored when a reload lands.
+pub enum LoadRestore {
+    /// Refresh: same files by path.
+    Paths {
+        cursor: Option<PathBuf>,
+        selected: Vec<PathBuf>,
+        was_multi: bool,
+    },
+    /// After a trash: same sheet position.
+    CursorPos(usize),
+}
+
+pub struct PendingLoad {
+    pub generation: u64,
+    pub dir: PathBuf,
+    pub restore: Option<LoadRestore>,
+    /// Status line to show after a clean load (e.g. "Moved N photos…").
+    pub after_status: Option<String>,
+}
+
+type LoadResult = (u64, PathBuf, Result<LoadedFolder, String>);
+
+/// Is a load result still the one the UI is waiting for?
+fn load_is_current(pending: Option<&PendingLoad>, generation: u64) -> bool {
+    pending.is_some_and(|p| p.generation == generation)
+}
+
+/// Scan `dir` and read marks, conflicts and EXIF for every item. Pure:
+/// no `App` access, safe to run on a worker thread (audit P1-5).
+fn load_folder_data(
+    dir: &Path,
+    recursive: bool,
+    scheme: &ColorClassScheme,
+    jpeg_policy: apature_metadata::items::JpegMarks,
+) -> Result<LoadedFolder, String> {
+    let t0 = Instant::now();
+    let scan = apature_core::scan(dir, &ScanOptions { recursive }).map_err(|e| e.to_string())?;
+    let mut items = scan.items;
+    let warnings = scan.warnings;
+    // The listing shows image files only. HEIC is still scanned
+    // (ingest copies it), but this decoder has no HEIC path, so
+    // its cells are not listed.
+    items.retain(|it| it.primary.kind.is_displayable_image());
+    for (i, it) in items.iter_mut().enumerate() {
+        it.id = i;
+    }
+    // Marks, conflicts and EXIF for every item up front: sorting by
+    // capture time needs them before the first frame.
+    let read: Vec<(Marks, Vec<String>, ExifState)> = items
+        .par_iter()
+        .map(|it| {
+            let src = items::read(it);
+            let m = src.effective(it, scheme);
+            let c = src
+                .conflicts(jpeg_policy)
+                .into_iter()
+                .map(|(p, c)| {
+                    format!(
+                        "{}: sidecar {} vs {} {}",
+                        c.field,
+                        c.sidecar,
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        c.embedded
+                    )
+                })
+                .collect();
+            // A failed read is not "no EXIF": keep the OS error
+            // so the inspector can say which one happened.
+            let e = match apature_metadata::exif::read(it.path()) {
+                Ok(e) => ExifState::Read(Box::new(e)),
+                Err(apature_metadata::exif::ExifError::NotFound) => ExifState::Absent,
+                Err(err) => {
+                    log::warn!("exif: cannot read {}: {err}", it.path().display());
+                    ExifState::Failed(err.to_string())
+                }
+            };
+            (m, c, e)
+        })
+        .collect();
+    Ok(LoadedFolder {
+        marks: read.iter().map(|(m, _, _)| *m).collect(),
+        conflicts: read.iter().map(|(_, c, _)| c.clone()).collect(),
+        exif: read.into_iter().map(|(_, _, e)| e).collect(),
+        items,
+        warnings,
+        scan_ms: t0.elapsed().as_secs_f32() * 1000.0,
+    })
+}
+
+/// Cursor and selection indices for a path-based restore: the cursor's
+/// file, and (for a multi-selection) every selected file still present.
+fn restore_targets(
+    items: &[PhotoItem],
+    cursor: Option<&Path>,
+    selected: &[PathBuf],
+    was_multi: bool,
+) -> Option<(usize, Vec<usize>)> {
+    let find = |p: &Path| items.iter().position(|it| it.path() == p);
+    let cur = cursor.and_then(find)?;
+    let sel = if was_multi {
+        selected.iter().filter_map(|p| find(p)).collect()
+    } else {
+        vec![cur]
+    };
+    Some((cur, sel))
+}
+
+/// The item index at sheet position `pos`, clamped to the view.
+fn cursor_at_pos(view: &[usize], pos: usize) -> Option<usize> {
+    view.get(pos.min(view.len().saturating_sub(1))).copied()
+}
+
 #[derive(Default)]
 pub struct ExportState {
     /// Export everything in the view rather than the selection.
@@ -709,6 +833,13 @@ pub struct App {
     pub deliver: DeliverState,
     export_jobs: crate::export_job::ExportJobs,
     deliver_jobs: DeliverJobs,
+    /// Folder loads run on a worker thread (audit P1-5): results arrive
+    /// here tagged with the generation they were issued under.
+    load_tx: crossbeam_channel::Sender<LoadResult>,
+    load_rx: crossbeam_channel::Receiver<LoadResult>,
+    pending_load: Option<PendingLoad>,
+    /// For waking the UI when a load lands.
+    ctx: egui::Context,
     pub pv: PreviewView,
     pub rename_dialog: Option<RenameDialog>,
     /// Internal metadata clipboard: marks plus IPTC of one photo.
@@ -955,6 +1086,7 @@ impl App {
             .retain(|p| p.is_dir() || p.starts_with("/Volumes"));
         let tree = crate::folder_tree::FolderTree::new(prefs.tree_expanded.clone());
         let platform = Platform::new(prefs.shortcut_layout);
+        let (load_tx, load_rx) = crossbeam_channel::unbounded();
         let mut app = App {
             folder: None,
             items: Vec::new(),
@@ -1030,6 +1162,10 @@ impl App {
             caption_write: None,
             export_jobs: crate::export_job::ExportJobs::new(cc.egui_ctx.clone()),
             deliver_jobs: DeliverJobs::new(cc.egui_ctx.clone()),
+            load_tx,
+            load_rx,
+            pending_load: None,
+            ctx: cc.egui_ctx.clone(),
             ingest_jobs: IngestJobs::new(cc.egui_ctx.clone(), ledger_path),
             drag_hover: 0,
             inspector_iptc: None,
@@ -1755,20 +1891,18 @@ impl App {
         match apature_core::fileops::trash(&files) {
             Ok(()) => {
                 let pos = self.cursor_pos();
-                if let Some(dir) = self.folder.clone() {
-                    self.load_folder(&dir);
-                }
-                if !self.view.is_empty() {
-                    let p = pos.min(self.view.len() - 1);
-                    self.cursor = self.view[p];
-                    self.selection.only(self.cursor);
-                    self.scroll_to_cursor = true;
-                }
-                self.status = format!(
+                let moved = format!(
                     "Moved {n} photo{} ({} files) to the Trash",
                     if n == 1 { "" } else { "s" },
                     files.len()
                 );
+                if let Some(dir) = self.folder.clone() {
+                    // Cursor lands back at the same sheet position when
+                    // the reload applies; the "Moved" line shows after.
+                    self.request_load(&dir, Some(LoadRestore::CursorPos(pos)), Some(moved));
+                } else {
+                    self.status = moved;
+                }
             }
             Err(e) => self.status = e.to_string(),
         }
@@ -3219,18 +3353,16 @@ impl App {
             .filter_map(|&i| self.items.get(i).map(|it| it.path().to_path_buf()))
             .collect();
         let was_multi = self.selection.len() > 1;
-        self.load_folder(&dir);
-        let find = |p: &PathBuf| self.items.iter().position(|it| it.path() == p.as_path());
-        if let Some(i) = cursor_path.as_ref().and_then(find) {
-            self.cursor = i;
-        }
-        if was_multi {
-            let idx: Vec<usize> = selected.iter().filter_map(find).collect();
-            self.selection.all(&idx);
-        } else if let Some(i) = cursor_path.as_ref().and_then(find) {
-            self.selection.only(i);
-        }
-        self.scroll_to_cursor = true;
+        // The restore runs in the apply step when the rescan lands.
+        self.request_load(
+            &dir,
+            Some(LoadRestore::Paths {
+                cursor: cursor_path,
+                selected,
+                was_multi,
+            }),
+            None,
+        );
     }
 
     /// The folder the running (or last planned) ingest writes into.
@@ -3290,8 +3422,16 @@ impl App {
             let parked = self.take_tab();
             let count = parked.items.len();
             let cur = self.active;
-            self.tabs[cur].state = Some(parked);
-            self.tabs[cur].count = count;
+            // A tab left mid-load has no state worth parking: its load
+            // result will be dropped as stale, so mark it stateless and
+            // let it rescan when shown again.
+            if self.pending_load.take().is_some() {
+                self.tabs[cur].state = None;
+                self.tabs[cur].count = 0;
+            } else {
+                self.tabs[cur].state = Some(parked);
+                self.tabs[cur].count = count;
+            }
         }
         self.tabs.push(Tab {
             folder: dir.to_path_buf(),
@@ -3416,12 +3556,22 @@ impl App {
         self.flush_marks();
         let parked = self.take_tab();
         let cur = self.active;
-        self.tabs[cur].count = parked.items.len();
-        self.tabs[cur].state = Some(parked);
+        if self.pending_load.take().is_some() {
+            self.tabs[cur].state = None;
+            self.tabs[cur].count = 0;
+        } else {
+            self.tabs[cur].count = parked.items.len();
+            self.tabs[cur].state = Some(parked);
+        }
+        let needs_load = self.tabs[i].state.is_none();
         if let Some(next) = self.tabs[i].state.take() {
             self.put_tab(next);
         }
         self.active = i;
+        if needs_load {
+            let d = self.tabs[i].folder.clone();
+            self.load_folder(&d);
+        }
         self.pool.clear_pending();
         self.sheet_fade_since = Some(Instant::now());
         if matches!(self.workspace, Workspace::Preview | Workspace::Caption)
@@ -3439,6 +3589,7 @@ impl App {
         if i == self.active {
             self.save_caption(false);
             let _ = self.take_tab();
+            self.pending_load = None;
             self.pool.clear_pending();
             self.tabs.remove(i);
             if self.tabs.is_empty() {
@@ -3446,10 +3597,15 @@ impl App {
                 self.workspace = Workspace::Sheet;
             } else {
                 let next = i.min(self.tabs.len() - 1);
+                let needs_load = self.tabs[next].state.is_none();
                 if let Some(st) = self.tabs[next].state.take() {
                     self.put_tab(st);
                 }
                 self.active = next;
+                if needs_load {
+                    let d = self.tabs[next].folder.clone();
+                    self.load_folder(&d);
+                }
             }
         } else {
             self.tabs.remove(i);
@@ -3460,129 +3616,196 @@ impl App {
         self.remember_tabs();
     }
 
-    /// Load `dir` into the active (empty or replaced) tab fields.
+    /// Load `dir` into the active (empty or replaced) tab fields. The
+    /// scan runs on a worker thread (audit P1-5); the sheet shows a
+    /// loading status with empty items until the data lands.
     fn load_folder(&mut self, dir: &Path) {
+        self.request_load(dir, None, None);
+    }
+
+    fn request_load(
+        &mut self,
+        dir: &Path,
+        restore: Option<LoadRestore>,
+        after_status: Option<String>,
+    ) {
         log::info!("open folder {}", dir.display());
         self.folder_unplugged = None;
-        let t0 = Instant::now();
-        match apature_core::scan(
-            dir,
-            &ScanOptions {
-                recursive: self.prefs.scan_subfolders,
-            },
-        ) {
-            Ok(scan) => {
-                let mut items = scan.items;
-                let scan_warnings = scan.warnings;
-                // The listing shows image files only. HEIC is still scanned
-                // (ingest copies it), but this decoder has no HEIC path, so
-                // its cells are not listed.
-                items.retain(|it| it.primary.kind.is_displayable_image());
-                for (i, it) in items.iter_mut().enumerate() {
-                    it.id = i;
-                }
-                self.pool.clear_pending();
-                self.next_generation += 1;
-                self.generation = self.next_generation;
-                let scheme = self.scheme.clone();
-                let jpeg_policy = self.prefs.jpeg_marks();
-                // Marks, conflicts and EXIF for every item up front: all three are
-                // cheap (sidecars are tiny, EXIF is a few page faults via mmap) and
-                // sorting by capture time needs them before the first frame.
-                let read: Vec<(Marks, Vec<String>, ExifState)> = items
-                    .par_iter()
-                    .map(|it| {
-                        let src = items::read(it);
-                        let m = src.effective(it, &scheme);
-                        let c = src
-                            .conflicts(jpeg_policy)
-                            .into_iter()
-                            .map(|(p, c)| {
-                                format!(
-                                    "{}: sidecar {} vs {} {}",
-                                    c.field,
-                                    c.sidecar,
-                                    p.file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_default(),
-                                    c.embedded
-                                )
-                            })
-                            .collect();
-                        // A failed read is not "no EXIF": keep the OS error
-                        // so the inspector can say which one happened.
-                        let e = match apature_metadata::exif::read(it.path()) {
-                            Ok(e) => ExifState::Read(Box::new(e)),
-                            Err(apature_metadata::exif::ExifError::NotFound) => ExifState::Absent,
-                            Err(err) => {
-                                log::warn!("exif: cannot read {}: {err}", it.path().display());
-                                ExifState::Failed(err.to_string())
-                            }
-                        };
-                        (m, c, e)
-                    })
-                    .collect();
-                let n = items.len();
-                self.items = items;
-                self.marks = read.iter().map(|(m, _, _)| *m).collect();
-                self.conflicts = read.iter().map(|(_, c, _)| c.clone()).collect();
-                self.exif = read.into_iter().map(|(_, _, e)| e).collect();
-                self.thumbs = vec![None; n];
-                self.thumb_err = vec![None; n];
-                // A reload forgets the I/O failures so every thumbnail is
-                // requested again: this is how the volume-recovery path
-                // (`folder_unplugged` → refresh_folder) retries them.
-                self.io_failed.clear();
-                self.io_status = false;
-                self.thumb_warmed = vec![false; n];
-                self.native = vec![None; n];
-                self.previews.clear();
-                self.preview_lru.clear();
-                self.selection.clear();
-                self.undo.clear();
-                self.filter = Filter::default();
-                self.rebuild_view();
-                self.cursor = self.view.first().copied().unwrap_or(0);
-                self.workspace = Workspace::Sheet;
-                self.folder = Some(dir.to_path_buf());
-                self.stats = Stats {
-                    scan_ms: t0.elapsed().as_secs_f32() * 1000.0,
-                    ..Default::default()
-                };
-                self.status = if scan_warnings.is_empty() {
-                    String::new()
-                } else {
-                    for w in &scan_warnings {
-                        log::warn!("folder scan warning: {w}");
+        self.pool.clear_pending();
+        self.next_generation += 1;
+        self.generation = self.next_generation;
+        let generation = self.generation;
+        // Empty sheet immediately: the tab switch is visible now, the
+        // photos appear when their data lands. Thumbnail requests start
+        // only after the apply step installs the items.
+        self.items.clear();
+        self.marks.clear();
+        self.conflicts.clear();
+        self.exif.clear();
+        self.thumbs.clear();
+        self.thumb_err.clear();
+        self.io_failed.clear();
+        self.io_status = false;
+        self.thumb_warmed.clear();
+        self.native.clear();
+        self.previews.clear();
+        self.preview_lru.clear();
+        self.selection.clear();
+        self.undo.clear();
+        self.filter = Filter::default();
+        self.view.clear();
+        self.pos.clear();
+        self.cursor = 0;
+        self.workspace = Workspace::Sheet;
+        self.folder = Some(dir.to_path_buf());
+        self.stats = Stats::default();
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.count = 0;
+        }
+        let shown = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string());
+        self.status = format!("Opening {shown}…");
+        self.status_since = Some(Instant::now());
+        self.pending_load = Some(PendingLoad {
+            generation,
+            dir: dir.to_path_buf(),
+            restore,
+            after_status,
+        });
+        let tx = self.load_tx.clone();
+        let ctx = self.ctx.clone();
+        let dir2 = dir.to_path_buf();
+        let recursive = self.prefs.scan_subfolders;
+        let scheme = self.scheme.clone();
+        let jpeg_policy = self.prefs.jpeg_marks();
+        let spawned = std::thread::Builder::new()
+            .name("folder-load".into())
+            .spawn(move || {
+                let result = load_folder_data(&dir2, recursive, &scheme, jpeg_policy);
+                let _ = tx.send((generation, dir2, result));
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            log::error!("could not start the folder load thread: {e}");
+            self.pending_load = None;
+            self.apply_load_error(dir, &format!("could not start loader: {e}"));
+        }
+    }
+
+    /// Install load results that landed. A result whose generation no
+    /// longer matches the pending load (a newer open or refresh
+    /// superseded it, or its tab was parked) is dropped silently.
+    fn drain_loads(&mut self) {
+        while let Ok((generation, dir, result)) = self.load_rx.try_recv() {
+            if !load_is_current(self.pending_load.as_ref(), generation) {
+                continue;
+            }
+            let pending = self.pending_load.take().expect("checked current");
+            match result {
+                Ok(loaded) => self.apply_loaded(&dir, loaded, pending),
+                Err(e) => self.apply_load_error(&dir, &e),
+            }
+        }
+    }
+
+    fn apply_loaded(&mut self, dir: &Path, loaded: LoadedFolder, pending: PendingLoad) {
+        let n = loaded.items.len();
+        self.items = loaded.items;
+        self.marks = loaded.marks;
+        self.conflicts = loaded.conflicts;
+        self.exif = loaded.exif;
+        self.thumbs = vec![None; n];
+        self.thumb_err = vec![None; n];
+        // A reload forgets the I/O failures so every thumbnail is
+        // requested again: this is how the volume-recovery path
+        // (`folder_unplugged` → refresh_folder) retries them.
+        self.io_failed.clear();
+        self.io_status = false;
+        self.thumb_warmed = vec![false; n];
+        self.native = vec![None; n];
+        self.previews.clear();
+        self.preview_lru.clear();
+        self.selection.clear();
+        self.undo.clear();
+        self.filter = Filter::default();
+        self.rebuild_view();
+        self.cursor = self.view.first().copied().unwrap_or(0);
+        self.workspace = Workspace::Sheet;
+        self.folder = Some(dir.to_path_buf());
+        self.stats = Stats {
+            scan_ms: loaded.scan_ms,
+            ..Default::default()
+        };
+        // Refresh/trash restore: put the cursor and selection back on
+        // the same photos (by path, or by sheet position after a trash).
+        match &pending.restore {
+            Some(LoadRestore::Paths {
+                cursor,
+                selected,
+                was_multi,
+            }) => {
+                if let Some((cur, sel)) =
+                    restore_targets(&self.items, cursor.as_deref(), selected, *was_multi)
+                {
+                    self.cursor = cur;
+                    if *was_multi {
+                        self.selection.all(&sel);
+                    } else {
+                        self.selection.only(cur);
                     }
-                    let msg = format!(
-                        "Folder scan incomplete ({} warning{}): {}",
-                        scan_warnings.len(),
-                        if scan_warnings.len() == 1 { "" } else { "s" },
-                        scan_warnings.join("; ")
-                    );
-                    self.toast(ui::toasts::Kind::Warn, msg.clone());
-                    msg
-                };
-                self.prefs.note_recent(dir);
-                self.prefs_dirty = true;
-                self.refresh_volumes();
-                if let Some(t) = self.tabs.get_mut(self.active) {
-                    t.count = n;
+                    self.scroll_to_cursor = true;
                 }
             }
-            Err(e) => {
-                self.status = format!("Could not open {}: {e}", dir.display());
-                if self.tabs.get(self.active).is_some_and(|t| t.folder == dir) {
-                    self.tabs.remove(self.active);
-                    self.active = self.active.min(self.tabs.len().saturating_sub(1));
-                    // Back to the tab that was showing: bring its parked
-                    // state back, or the next folder opened would park this
-                    // empty one over it (a blank tab that can't be reopened).
-                    if let Some(st) = self.tabs.get_mut(self.active).and_then(|t| t.state.take()) {
-                        self.put_tab(st);
-                    }
+            Some(LoadRestore::CursorPos(pos)) => {
+                if let Some(cur) = cursor_at_pos(&self.view, *pos) {
+                    self.cursor = cur;
+                    self.selection.only(cur);
+                    self.scroll_to_cursor = true;
                 }
+            }
+            None => {}
+        }
+        if self.launch.demo {
+            let view = self.view.clone();
+            self.selection.all(&view);
+        }
+        self.status = if loaded.warnings.is_empty() {
+            pending.after_status.clone().unwrap_or_default()
+        } else {
+            for w in &loaded.warnings {
+                log::warn!("folder scan warning: {w}");
+            }
+            let msg = format!(
+                "Folder scan incomplete ({} warning{}): {}",
+                loaded.warnings.len(),
+                if loaded.warnings.len() == 1 { "" } else { "s" },
+                loaded.warnings.join("; ")
+            );
+            self.toast(ui::toasts::Kind::Warn, msg.clone());
+            msg
+        };
+        self.prefs.note_recent(dir);
+        self.prefs_dirty = true;
+        self.refresh_volumes();
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.count = n;
+        }
+    }
+
+    fn apply_load_error(&mut self, dir: &Path, e: &str) {
+        self.status = format!("Could not open {}: {e}", dir.display());
+        if self.tabs.get(self.active).is_some_and(|t| t.folder == dir) {
+            self.tabs.remove(self.active);
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            // Back to the tab that was showing: bring its parked
+            // state back, or the next folder opened would park this
+            // empty one over it (a blank tab that can't be reopened).
+            if let Some(st) = self.tabs.get_mut(self.active).and_then(|t| t.state.take()) {
+                self.put_tab(st);
+            } else if let Some(d) = self.tabs.get(self.active).map(|t| t.folder.clone()) {
+                self.load_folder(&d);
             }
         }
     }
@@ -5905,6 +6128,7 @@ impl eframe::App for App {
         self.drain_extract();
         self.drain_export();
         self.drain_deliver();
+        self.drain_loads();
         self.handle_drops(ctx);
         if self.platform.set_shortcuts(self.prefs.shortcut_layout) {
             self.sync_menu();
@@ -6143,6 +6367,108 @@ fn upload(ctx: &egui::Context, name: &str, rgb: &Rgb, gain_stops: u8) -> Texture
         ColorImage::from_rgb([rgb.width as usize, rgb.height as usize], &boosted)
     };
     ctx.load_texture(name, img, TextureOptions::LINEAR)
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    fn jpeg_bytes() -> Vec<u8> {
+        let img = apature_preview::Rgb {
+            width: 8,
+            height: 8,
+            data: vec![120u8; 8 * 8 * 3],
+        };
+        apature_preview::decode::encode_jpeg(&img, 85).unwrap()
+    }
+
+    /// The pure load function needs no App: scan + marks + EXIF come back
+    /// as data (audit P1-5).
+    #[test]
+    fn load_folder_data_reads_items_marks_and_exif() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("A.JPG"), jpeg_bytes()).unwrap();
+        std::fs::write(dir.path().join("B.JPG"), jpeg_bytes()).unwrap();
+        let scheme = ColorClassScheme::default();
+        let marks = apature_metadata::xmp::XmpMarks::from_marks(
+            &Marks {
+                rating: Rating(4),
+                color_class: ColorClass(1),
+                tagged: true,
+            },
+            &scheme,
+        );
+        apature_metadata::xmp::write_marks(&dir.path().join("A.xmp"), &marks).unwrap();
+        let loaded = load_folder_data(
+            dir.path(),
+            false,
+            &scheme,
+            apature_metadata::items::JpegMarks::Sidecar,
+        )
+        .unwrap();
+        assert_eq!(loaded.items.len(), 2);
+        let a = loaded
+            .items
+            .iter()
+            .position(|it| it.path().ends_with("A.JPG"))
+            .unwrap();
+        assert_eq!(loaded.marks[a].rating, Rating(4));
+        assert!(loaded.marks[a].tagged);
+        assert_eq!(loaded.exif.len(), 2);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn a_stale_generation_result_is_not_current() {
+        let pending = PendingLoad {
+            generation: 7,
+            dir: PathBuf::from("/x"),
+            restore: None,
+            after_status: None,
+        };
+        assert!(load_is_current(Some(&pending), 7));
+        assert!(
+            !load_is_current(Some(&pending), 6),
+            "superseded load dropped"
+        );
+        assert!(!load_is_current(None, 7), "parked/closed tab dropped");
+    }
+
+    #[test]
+    fn refresh_restore_finds_cursor_and_selection_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["A.JPG", "B.JPG", "C.JPG"] {
+            std::fs::write(dir.path().join(n), jpeg_bytes()).unwrap();
+        }
+        let scheme = ColorClassScheme::default();
+        let loaded = load_folder_data(
+            dir.path(),
+            false,
+            &scheme,
+            apature_metadata::items::JpegMarks::Sidecar,
+        )
+        .unwrap();
+        let path = |n: &str| dir.path().join(n);
+        let (cur, sel) = restore_targets(
+            &loaded.items,
+            Some(&path("B.JPG")),
+            &[path("A.JPG"), path("C.JPG"), path("GONE.JPG")],
+            true,
+        )
+        .unwrap();
+        assert!(loaded.items[cur].path().ends_with("B.JPG"));
+        assert_eq!(sel.len(), 2, "the vanished file drops out, the rest stay");
+        // Single selection restores to just the cursor.
+        let (_, sel) =
+            restore_targets(&loaded.items, Some(&path("B.JPG")), &[path("A.JPG")], false).unwrap();
+        assert_eq!(sel, vec![cur]);
+        // A cursor whose file vanished restores nothing.
+        assert!(restore_targets(&loaded.items, Some(&path("GONE.JPG")), &[], false).is_none());
+        // Sheet-position restore clamps.
+        assert_eq!(cursor_at_pos(&[10, 20, 30], 1), Some(20));
+        assert_eq!(cursor_at_pos(&[10, 20, 30], 99), Some(30));
+        assert_eq!(cursor_at_pos(&[], 0), None);
+    }
 }
 
 #[cfg(test)]

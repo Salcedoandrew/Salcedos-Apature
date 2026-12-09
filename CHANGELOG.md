@@ -19,6 +19,7 @@ All notable, user-visible changes. Versions follow semantic versioning;
 - Writing marks or captions into a photo or sidecar now keeps the file's permissions (a private or read-only file stays that way), writes through symlinks to the real photo instead of replacing the link, and keeps hardlinked copies in sync.
 - A photo file that is truncated or whose drive drops out while it is being read now reports an error instead of crashing the app.
 - Delivery to an unreachable or stalled server now gives up with a clear error instead of hanging forever, a delivery in progress can be cancelled, and testing a delivery destination no longer freezes the app while it waits.
+- Opening, refreshing, or switching to a folder no longer freezes the app while it scans: the window stays responsive with an "Opening…" status and the photos appear when ready, with the cursor and selection restored after a refresh.
 
 ## [0.2.2] — 2026-12-06
 
