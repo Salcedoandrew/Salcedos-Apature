@@ -558,7 +558,72 @@ pub fn embedded_packet_in_jpeg(data: &[u8]) -> Option<&str> {
 }
 
 /// Read marks embedded in a JPEG file. `Ok(None)` when it carries no XMP.
+///
+/// The XMP packet lives in a header APP1 segment, before the scan data,
+/// so walk the segments and read only APP1 payloads instead of loading
+/// a whole 15 MB JPEG per photo on folder open. A walk that cannot
+/// prove its answer (truncated header, unreadable segment) falls back
+/// to the whole-file read and the in-memory parser.
 pub fn read_embedded(path: &Path) -> Result<Option<XmpMarks>, XmpError> {
+    use std::io::{Read, Seek, SeekFrom};
+    const SIG: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    let mut f = fs::File::open(path)?;
+    let file_len = f.metadata()?.len();
+    let mut soi = [0u8; 2];
+    if f.read_exact(&mut soi).is_err() || soi != [0xFF, 0xD8] {
+        // Not a JPEG (or too short to be one): the in-memory parser
+        // returns None for these too, but only a full read proves a
+        // short file is not a truncated JPEG header.
+        let data = fs::read(path)?;
+        return Ok(embedded_packet_in_jpeg(&data).map(parse));
+    }
+    let mut pos = 2u64;
+    loop {
+        if pos + 4 > file_len {
+            break;
+        }
+        let mut head = [0u8; 4];
+        if f.read_exact(&mut head).is_err() {
+            break;
+        }
+        if head[0] != 0xFF {
+            break;
+        }
+        let marker = head[1];
+        if marker == 0xFF {
+            pos += 1;
+            f.seek(SeekFrom::Start(pos))?;
+            continue;
+        }
+        if matches!(marker, 0xD8 | 0x01 | 0xD0..=0xD7) {
+            pos += 2;
+            f.seek(SeekFrom::Start(pos))?;
+            continue;
+        }
+        let len = u16::from_be_bytes([head[2], head[3]]) as u64;
+        if len < 2 || marker == 0xDA {
+            // SOS: the header is over. A clean stop here is the same
+            // answer the in-memory parser gives.
+            return Ok(None);
+        }
+        if pos + 2 + len > file_len {
+            break;
+        }
+        if marker == 0xE1 {
+            let mut seg = vec![0u8; (len - 2) as usize];
+            if f.read_exact(&mut seg).is_err() {
+                break;
+            }
+            if seg.starts_with(SIG) {
+                return Ok(std::str::from_utf8(&seg[SIG.len()..]).ok().map(parse));
+            }
+        } else {
+            f.seek(SeekFrom::Current((len - 2) as i64))?;
+        }
+        pos += 2 + len;
+    }
+    // The walk broke off before SOS: truncated or malformed header.
+    // Reproduce the whole-file answer.
     let data = fs::read(path)?;
     Ok(embedded_packet_in_jpeg(&data).map(parse))
 }
@@ -634,6 +699,50 @@ mod tests {
  </rdf:RDF>
 </x:xmpmeta>
 <?xpacket end="w"?>"#;
+
+    /// Embedded marks are read from header segments only: the packet
+    /// is found without loading the scan data, a packet after SOS is
+    /// not header XMP, and a truncated header degrades to `None`.
+    #[test]
+    fn read_embedded_walks_header_segments_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = |jpeg: &mut Vec<u8>, marker: u8, payload: &[u8]| {
+            jpeg.extend([0xFF, marker]);
+            jpeg.extend(((payload.len() + 2) as u16).to_be_bytes());
+            jpeg.extend(payload);
+        };
+        let mut xmp = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+        xmp.extend(PM_STYLE.as_bytes());
+
+        let mut jpeg = vec![0xFF, 0xD8];
+        seg(&mut jpeg, 0xE0, b"JFIF\0");
+        seg(&mut jpeg, 0xE1, &xmp);
+        jpeg.extend([0xFF, 0xDA]);
+        jpeg.resize(1_000_000, 0xAB);
+        let path = dir.path().join("marked.jpg");
+        std::fs::write(&path, &jpeg).unwrap();
+        assert_eq!(
+            read_embedded(&path).unwrap().and_then(|m| m.rating),
+            Some(4)
+        );
+
+        // The same packet after SOS is scan data, not embedded XMP.
+        let mut jpeg = vec![0xFF, 0xD8];
+        seg(&mut jpeg, 0xE0, b"JFIF\0");
+        jpeg.extend([0xFF, 0xDA]);
+        seg(&mut jpeg, 0xE1, &xmp);
+        let path = dir.path().join("late.jpg");
+        std::fs::write(&path, &jpeg).unwrap();
+        assert_eq!(read_embedded(&path).unwrap(), None);
+
+        // A header segment claiming bytes past EOF: no marks, no error.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend(60_000u16.to_be_bytes());
+        jpeg.extend(b"http://ns.adobe.com/xap/1.0/\0");
+        let path = dir.path().join("cut.jpg");
+        std::fs::write(&path, &jpeg).unwrap();
+        assert_eq!(read_embedded(&path).unwrap(), None);
+    }
 
     #[test]
     fn parses_photo_mechanic_attributes() {

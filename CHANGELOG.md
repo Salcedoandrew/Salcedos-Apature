@@ -3,6 +3,11 @@
 All notable, user-visible changes. Versions follow semantic versioning;
 0.x while the app is finding its shape.
 
+## [Unreleased]
+
+### Fixed
+- Opening a large folder is far faster: EXIF and embedded marks are now read from each photo's header bytes only, instead of loading every RAW and JPEG whole before the contact sheet appears. A 994-pair folder that pulled roughly 40 GB off the drive to open now reads a few tens of megabytes, with the same values shown.
+
 ## [0.2.3] — 2026-12-09
 
 ### Fixed
