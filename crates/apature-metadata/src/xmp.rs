@@ -114,24 +114,54 @@ pub(crate) fn cached_re(pat: &str) -> Result<Regex, regex::Error> {
     Ok(compiled)
 }
 
-static RE_RATING: OnceLock<Regex> = OnceLock::new();
-static RE_LABEL: OnceLock<Regex> = OnceLock::new();
-static RE_CLASS: OnceLock<Regex> = OnceLock::new();
-static RE_TAGGED: OnceLock<Regex> = OnceLock::new();
 static RE_DESC_OPEN: OnceLock<Regex> = OnceLock::new();
 
-/// Matches `prefix:Name="v"` or `<prefix:Name>v</prefix:Name>`; group 2 or 4 is the value.
+/// An attribute span inside a tag that may itself contain `>` inside a
+/// quoted value: any run of non-quote characters and quoted strings.
+pub(crate) const ATTR_SPAN: &str = r#"(?:[^>"']|"[^"]*"|'[^']*')*"#;
+
+/// Matches `prefix:Name="v"`, `prefix:Name='v'`,
+/// `<prefix:Name>v</prefix:Name>` or the self-closing `<prefix:Name/>`.
+/// Group 1 or 2 is an attribute value (double- or single-quoted), group 3
+/// is element text; a self-closing match has no group (empty value).
+/// `prefixes` is a regex alternation of already-escaped prefixes.
 pub(crate) fn prop_pattern(prefixes: &str, name: &str) -> String {
     format!(
-        r#"(?s)(?:\b(?:{p}):{n}\s*=\s*"([^"]*)")|(?:<(?:{p}):{n}(?:\s[^>]*)?>\s*(.*?)\s*</(?:{p}):{n}\s*>)"#,
+        r#"(?s)(?:\b(?:{p}):{n}\s*=\s*(?:"([^"]*)"|'([^']*)'))|(?:<(?:{p}):{n}(?:\s{a})?>\s*(.*?)\s*</(?:{p}):{n}\s*>)|(?:<(?:{p}):{n}(?:\s{a})?/>)"#,
         p = prefixes,
-        n = name
+        n = name,
+        a = ATTR_SPAN
     )
 }
 
 pub(crate) fn value_of(re: &Regex, text: &str) -> Option<String> {
     let c = re.captures(text)?;
-    c.get(1).or_else(|| c.get(2)).map(|m| unescape(m.as_str()))
+    match c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)) {
+        Some(m) => Some(unescape(m.as_str())),
+        // Matched the self-closing form: present, with an empty value.
+        None => Some(String::new()),
+    }
+}
+
+/// The prefixes a property of `ns` may appear under in `text`: the usual
+/// ones, plus any other prefix the document binds to the same URI.
+pub(crate) fn prefixes_for(text: &str, ns: &str, usual: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = usual.iter().map(|s| s.to_string()).collect();
+    if let Some(p) = declared_prefix(text, ns) {
+        if !v.contains(&p) {
+            v.push(p);
+        }
+    }
+    v
+}
+
+/// `prefixes` as a regex alternation, each escaped.
+pub(crate) fn prefix_alt(prefixes: &[String]) -> String {
+    prefixes
+        .iter()
+        .map(|p| regex::escape(p))
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 pub(crate) fn unescape(s: &str) -> String {
@@ -151,22 +181,22 @@ pub(crate) fn escape(s: &str) -> String {
 
 /// Parse marks out of sidecar text.
 pub fn parse(text: &str) -> XmpMarks {
-    let rating = value_of(re(&RE_RATING, &prop_pattern("xmp|xap", "Rating")), text)
+    let xmp_alt = prefix_alt(&prefixes_for(text, NS_XMP, &["xmp", "xap"]));
+    let pm_alt = prefix_alt(&prefixes_for(text, NS_PM, &["photomechanic"]));
+    let prop = |alt: &str, name: &str| {
+        cached_re(&prop_pattern(alt, name))
+            .ok()
+            .and_then(|re| value_of(&re, text))
+    };
+    let rating = prop(&xmp_alt, "Rating")
         .and_then(|v| v.trim().parse::<f32>().ok())
         .map(|v| v.round() as i8);
-    let label = value_of(re(&RE_LABEL, &prop_pattern("xmp|xap", "Label")), text)
+    let label = prop(&xmp_alt, "Label")
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
-    let color_class = value_of(
-        re(&RE_CLASS, &prop_pattern("photomechanic", "ColorClass")),
-        text,
-    )
-    .and_then(|v| v.trim().parse::<u8>().ok());
-    let tagged = value_of(
-        re(&RE_TAGGED, &prop_pattern("photomechanic", "Tagged")),
-        text,
-    )
-    .map(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1"));
+    let color_class = prop(&pm_alt, "ColorClass").and_then(|v| v.trim().parse::<u8>().ok());
+    let tagged =
+        prop(&pm_alt, "Tagged").map(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1"));
     XmpMarks {
         rating,
         label,
@@ -199,7 +229,7 @@ pub(crate) fn empty_sidecar() -> String {
 /// Find the prefix a document binds to a namespace URI, if any.
 pub(crate) fn declared_prefix(text: &str, ns: &str) -> Option<String> {
     let pat = cached_re(&format!(
-        r#"xmlns:([A-Za-z_][\w.-]*)\s*=\s*"{}""#,
+        r#"xmlns:([A-Za-z_][\w.-]*)\s*=\s*(?:"{0}"|'{0}')"#,
         regex::escape(ns)
     ))
     .expect("valid regex");
@@ -221,23 +251,27 @@ pub(crate) fn set_prop(
     name: &str,
     value: Option<&str>,
 ) -> Result<(), XmpError> {
-    let pat = cached_re(&prop_pattern(&prefixes.join("|"), name)).expect("valid regex");
+    // Search the canonical prefixes plus whatever prefix this document
+    // binds to the namespace, so a property written under a foreign
+    // prefix is updated rather than duplicated.
+    let search = prefixes_for(text, ns, prefixes);
+    let pat = cached_re(&prop_pattern(&prefix_alt(&search), name)).expect("valid regex");
     if let Some(c) = pat.captures(text) {
         let whole = c.get(0).expect("group 0");
         let replacement = match value {
             Some(v) => {
                 // Keep the prefix the document already used for this property.
                 let matched = whole.as_str();
-                let used = prefixes
+                let used = search
                     .iter()
                     .find(|p| {
                         matched
                             .trim_start_matches('<')
                             .starts_with(&format!("{p}:"))
                     })
-                    .copied()
+                    .map(String::as_str)
                     .unwrap_or(prefixes[0]);
-                if c.get(1).is_some() {
+                if c.get(1).is_some() || c.get(2).is_some() {
                     format!("{used}:{name}=\"{}\"", escape(v))
                 } else {
                     format!("<{used}:{name}>{}</{used}:{name}>", escape(v))
@@ -325,6 +359,96 @@ pub fn satisfies(want: &XmpMarks, got: &XmpMarks) -> bool {
         })
 }
 
+/// The file a write to `path` must actually land on. A symlink is
+/// resolved so the link survives and the real file is edited; renaming
+/// over the link itself would leave the photo unchanged while the marks
+/// look saved. A path that does not exist yet is its own target; a
+/// dangling symlink fails canonicalize and that error is returned rather
+/// than silently replacing the link.
+pub(crate) fn resolve_target(path: &Path) -> io::Result<std::path::PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() => fs::canonicalize(path),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `bytes` over the file at `path` (resolved through symlinks),
+/// preserving its permission bits: temp → fsync → copy permissions →
+/// `before_rename` → rename, temp removed on failure.
+///
+/// A hardlinked file (nlink > 1) is written in place instead — renaming
+/// would break the link and leave the other name stale. That trades
+/// away rename atomicity for that file: a crash mid-write can leave it
+/// torn, where the rename path cannot. The bytes written have already
+/// passed the caller's read-back verification before this is called.
+pub(crate) fn replace_atomically(
+    path: &Path,
+    tmp_for: impl FnOnce(&Path) -> std::path::PathBuf,
+    bytes: &[u8],
+    before_rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let target = resolve_target(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata(&target).is_ok_and(|md| md.nlink() > 1) {
+            return write_in_place(&target, bytes);
+        }
+    }
+    let tmp = tmp_for(&target);
+    let result = (|| {
+        fs::write(&tmp, bytes)?;
+        fs::File::open(&tmp)?.sync_all()?;
+        // The replacement must not come back with default permissions: a
+        // 0600 photo stays 0600, a read-only file stays read-only.
+        if let Ok(md) = fs::metadata(&target) {
+            fs::set_permissions(&tmp, md.permissions())?;
+        }
+        before_rename(&target, &tmp)?;
+        fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Overwrite `target`'s bytes without renaming (see
+/// [`replace_atomically`] for when and why). Dates are captured first
+/// and restored after, best-effort: the bytes are already written by
+/// then, so a date failure must not report the write as failed.
+fn write_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let times = fs::metadata(target).ok().map(|m| {
+        #[allow(unused_mut)]
+        let mut times = fs::FileTimes::new();
+        if let Ok(t) = m.modified() {
+            times = times.set_modified(t);
+        }
+        if let Ok(t) = m.accessed() {
+            times = times.set_accessed(t);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::FileTimesExt;
+            if let Ok(c) = m.created() {
+                times = times.set_created(c);
+            }
+        }
+        times
+    });
+    let mut f = fs::OpenOptions::new().write(true).open(target)?;
+    f.write_all(bytes)?;
+    f.set_len(bytes.len() as u64)?;
+    f.sync_all()?;
+    if let Some(times) = times {
+        let _ = f.set_times(times);
+    }
+    Ok(())
+}
+
 /// Generic atomic sidecar edit: read (or start empty), `edit` the text,
 /// `verify` the result, then temp → fsync → rename. The original is never
 /// touched unless verification passes.
@@ -350,16 +474,12 @@ pub fn write_sidecar_with(
     if !verify(&updated) {
         return Err(XmpError::Verify(path.to_path_buf()));
     }
-    let tmp = path.with_extension(format!("xmp.tmp{}-{}", std::process::id(), next_tmp_seq()));
-    let result = (|| {
-        fs::write(&tmp, updated.as_bytes())?;
-        fs::File::open(&tmp)?.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result?;
+    replace_atomically(
+        path,
+        |t| t.with_extension(format!("xmp.tmp{}-{}", std::process::id(), next_tmp_seq())),
+        updated.as_bytes(),
+        |_, _| Ok(()),
+    )?;
     // New or replaced: the sidecar now has this name, whatever was guessed.
     apature_core::sidecars::note_written(path);
     Ok(())
@@ -387,16 +507,12 @@ pub fn write_marks(path: &Path, marks: &XmpMarks) -> Result<(), XmpError> {
     if !satisfies(marks, &parse(&updated)) {
         return Err(XmpError::Verify(path.to_path_buf()));
     }
-    let tmp = path.with_extension(format!("xmp.tmp{}-{}", std::process::id(), next_tmp_seq()));
-    let result = (|| {
-        fs::write(&tmp, updated.as_bytes())?;
-        fs::File::open(&tmp)?.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result?;
+    replace_atomically(
+        path,
+        |t| t.with_extension(format!("xmp.tmp{}-{}", std::process::id(), next_tmp_seq())),
+        updated.as_bytes(),
+        |_, _| Ok(()),
+    )?;
     // New or replaced: the sidecar now has this name, whatever was guessed.
     apature_core::sidecars::note_written(path);
     Ok(())
@@ -860,6 +976,90 @@ mod tests {
     }
 
     #[test]
+    fn single_quoted_attributes_read_and_update_in_place() {
+        let t = r#"<rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmp:Rating='3' xmp:Label='Red'></rdf:Description>"#;
+        let m = parse(t);
+        assert_eq!(m.rating, Some(3));
+        assert_eq!(m.label.as_deref(), Some("Red"));
+        let out = apply(
+            t,
+            &XmpMarks {
+                rating: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains(r#"xmp:Rating="5""#), "{out}");
+        assert_eq!(
+            out.matches("xmp:Rating").count(),
+            1,
+            "updated, not duplicated"
+        );
+        assert_eq!(parse(&out).rating, Some(5));
+    }
+
+    #[test]
+    fn a_foreign_prefix_for_the_xmp_namespace_is_honoured() {
+        let t = r#"<rdf:Description rdf:about="" xmlns:foo="http://ns.adobe.com/xap/1.0/" foo:Rating="3"></rdf:Description>"#;
+        assert_eq!(parse(t).rating, Some(3));
+        let out = apply(
+            t,
+            &XmpMarks {
+                rating: Some(5),
+                label: Some("Winner".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains(r#"foo:Rating="5""#), "{out}");
+        assert!(out.contains(r#"foo:Label="Winner""#), "{out}");
+        assert!(
+            !out.contains("xmp:Rating"),
+            "no second copy under xmp: {out}"
+        );
+        assert_eq!(parse(&out).rating, Some(5));
+    }
+
+    #[test]
+    fn a_greater_than_inside_an_attribute_value_does_not_break_the_element() {
+        let t = r#"<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><xmp:Rating crs:Note="1 > 0">4</xmp:Rating><xmp:Label>Red</xmp:Label></rdf:Description>"#;
+        let m = parse(t);
+        assert_eq!(m.rating, Some(4));
+        assert_eq!(m.label.as_deref(), Some("Red"));
+        let out = apply(
+            t,
+            &XmpMarks {
+                rating: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains("<xmp:Rating>2</xmp:Rating>"), "{out}");
+        assert_eq!(
+            out.matches("xmp:Rating").count(),
+            2,
+            "one element, open + close"
+        );
+    }
+
+    #[test]
+    fn a_self_closing_property_element_is_found_and_filled() {
+        let t = r#"<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><xmp:Rating/></rdf:Description>"#;
+        assert_eq!(parse(t).rating, None, "present but empty");
+        let out = apply(
+            t,
+            &XmpMarks {
+                rating: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains("<xmp:Rating>3</xmp:Rating>"), "{out}");
+        assert_eq!(out.matches("xmp:Rating").count(), 2);
+        assert_eq!(parse(&out).rating, Some(3));
+    }
+
+    #[test]
     fn malformed_sidecar_without_description_is_refused() {
         let m = XmpMarks {
             rating: Some(3),
@@ -908,6 +1108,69 @@ mod tests {
             1,
             "no temp file left behind"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn edits_preserve_permissions_symlinks_and_hardlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let scheme = ColorClassScheme::default();
+        let marks = XmpMarks::from_marks(
+            &Marks {
+                rating: Rating(4),
+                color_class: ColorClass(1),
+                tagged: true,
+            },
+            &scheme,
+        );
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // A read-only sidecar keeps its mode through an edit (the rename
+        // succeeds on directory permission; the replacement must not come
+        // back writable).
+        let ro = dir.path().join("ro.xmp");
+        fs::write(&ro, PM_STYLE).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+        write_marks(&ro, &marks).unwrap();
+        assert_eq!(mode(&ro), 0o444, "read-only mode survives the edit");
+        assert_eq!(read_sidecar(&ro).unwrap().unwrap().rating, Some(4));
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // A private sidecar stays private.
+        let priv_p = dir.path().join("priv.xmp");
+        fs::write(&priv_p, PM_STYLE).unwrap();
+        fs::set_permissions(&priv_p, fs::Permissions::from_mode(0o600)).unwrap();
+        write_marks(&priv_p, &marks).unwrap();
+        assert_eq!(mode(&priv_p), 0o600);
+
+        // A symlinked sidecar: the link survives and the target is edited.
+        let target = dir.path().join("real.xmp");
+        fs::write(&target, PM_STYLE).unwrap();
+        let link = dir.path().join("link.xmp");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_marks(&link, &marks).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself must not be replaced"
+        );
+        assert_eq!(
+            read_sidecar(&target).unwrap().unwrap().rating,
+            Some(4),
+            "the real file carries the marks"
+        );
+
+        // A hardlinked sidecar: both names see the edit, still one inode.
+        let a = dir.path().join("a.xmp");
+        let b = dir.path().join("b.xmp");
+        fs::write(&a, PM_STYLE).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        write_marks(&a, &marks).unwrap();
+        assert_eq!(fs::metadata(&a).unwrap().nlink(), 2, "link not broken");
+        assert_eq!(read_sidecar(&b).unwrap().unwrap().rating, Some(4));
     }
 
     #[test]

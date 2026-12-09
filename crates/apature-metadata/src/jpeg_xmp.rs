@@ -264,25 +264,22 @@ pub fn write_with(
     if !verify(back) {
         return Err(JpegXmpError::Verify(path.to_path_buf()));
     }
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(
-        ".{name}.xmp-tmp{}-{}",
-        std::process::id(),
-        xmp::next_tmp_seq()
-    ));
-    let result = (|| {
-        fs::write(&tmp, &out)?;
-        fs::File::open(&tmp)?.sync_all()?;
-        keep_dates(path, &tmp)?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result?;
+    xmp::replace_atomically(
+        path,
+        |t| {
+            let name = t
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            t.with_file_name(format!(
+                ".{name}.xmp-tmp{}-{}",
+                std::process::id(),
+                xmp::next_tmp_seq()
+            ))
+        },
+        &out,
+        keep_dates,
+    )?;
     Ok(())
 }
 
@@ -304,25 +301,22 @@ pub fn write_marks(path: &Path, marks: &XmpMarks) -> Result<(), JpegXmpError> {
     if !xmp::satisfies(marks, &back) {
         return Err(JpegXmpError::Verify(path.to_path_buf()));
     }
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(
-        ".{name}.xmp-tmp{}-{}",
-        std::process::id(),
-        xmp::next_tmp_seq()
-    ));
-    let result = (|| {
-        fs::write(&tmp, &out)?;
-        fs::File::open(&tmp)?.sync_all()?;
-        keep_dates(path, &tmp)?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result?;
+    xmp::replace_atomically(
+        path,
+        |t| {
+            let name = t
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            t.with_file_name(format!(
+                ".{name}.xmp-tmp{}-{}",
+                std::process::id(),
+                xmp::next_tmp_seq()
+            ))
+        },
+        &out,
+        keep_dates,
+    )?;
     Ok(())
 }
 
@@ -420,6 +414,40 @@ mod tests {
             &out2[out2.len() - 8..],
             &src[src.len() - 8..],
             "scan data and EOI intact"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_marks_preserves_mode_and_writes_through_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let p = dir.path().join("priv.jpg");
+        fs::write(&p, skeleton(false)).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        write_marks(&p, &marks()).unwrap();
+        assert_eq!(mode(&p), 0o600, "a 0600 photo stays 0600");
+        assert_eq!(xmp::read_embedded(&p).unwrap().unwrap().rating, Some(4));
+
+        // Symlink: marks land on the real photo, the link survives.
+        let target = dir.path().join("real.jpg");
+        fs::write(&target, skeleton(false)).unwrap();
+        let link = dir.path().join("link.jpg");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_marks(&link, &marks()).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself must not be replaced"
+        );
+        assert_eq!(
+            xmp::read_embedded(&target).unwrap().unwrap().rating,
+            Some(4),
+            "the real photo carries the marks"
         );
     }
 

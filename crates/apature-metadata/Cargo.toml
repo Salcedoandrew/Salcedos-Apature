@@ -9,7 +9,6 @@ description = "EXIF reading and XMP sidecar read/write compatible with Photo Mec
 apature-core.workspace = true
 thiserror.workspace = true
 regex.workspace = true
-memmap2.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

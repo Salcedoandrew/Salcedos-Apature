@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::path::Path;
 
 use apature_core::tiff::{tag, Tiff};
@@ -306,10 +305,11 @@ pub enum ExifError {
 
 /// Read the summary from a file (RAW/TIFF or JPEG).
 pub fn read(path: &Path) -> Result<ExifSummary, ExifError> {
-    let file = File::open(path)?;
-    // SAFETY: read-only mapping, see apature_preview::Source for the rationale.
-    let map = unsafe { memmap2::Mmap::map(&file)? };
-    from_bytes(&map).ok_or(ExifError::NotFound)
+    // An owned read, not a memory map: a file truncated or a volume
+    // dropped mid-read must surface as an IO error, not a SIGBUS that
+    // kills the app (audit P1-8).
+    let data = std::fs::read(path)?;
+    from_bytes(&data).ok_or(ExifError::NotFound)
 }
 
 /// Read the summary from in-memory bytes. Returns `None` if no TIFF header
@@ -609,6 +609,26 @@ mod tests {
             "an unreadable file is an Io error, not NotFound: {:?}",
             got.err().map(|e| e.to_string())
         );
+    }
+
+    /// A TIFF truncated mid-IFD (card pulled during a copy) returns an
+    /// error; with the old memory map this could SIGBUS the process
+    /// (audit P1-8).
+    #[test]
+    fn a_truncated_file_returns_an_error_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.tif");
+        std::fs::write(&path, tiff_ascii(tag::MODEL, "NIKON Z 6_2")).unwrap();
+        assert_eq!(read(&path).unwrap().model.as_deref(), Some("NIKON Z 6_2"));
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(9).unwrap(); // header + half an entry count
+        drop(f);
+        assert!(read(&path).is_err(), "truncated TIFF must error, not crash");
+        // Mid-entry truncation degrades to an empty summary, still no crash.
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(16).unwrap();
+        drop(f);
+        let _ = read(&path);
     }
 
     /// A little-endian TIFF with one ASCII entry in its first IFD.

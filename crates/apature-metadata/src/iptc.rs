@@ -5,7 +5,7 @@
 //! is touched. Language alternatives (`rdf:Alt`), ordered lists (`rdf:Seq`)
 //! and bags (`rdf:Bag`) are handled as whole elements.
 
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -326,42 +326,50 @@ static RE_LI: OnceLock<Regex> = OnceLock::new();
 static RE_XDEFAULT: OnceLock<Regex> = OnceLock::new();
 
 fn li_re() -> &'static Regex {
-    RE_LI.get_or_init(|| Regex::new(r"(?s)<rdf:li(?:\s[^>]*)?>(.*?)</rdf:li>").unwrap())
+    RE_LI.get_or_init(|| {
+        Regex::new(&format!(
+            r"(?s)<rdf:li(?:\s{a})?>(.*?)</rdf:li>",
+            a = xmp::ATTR_SPAN
+        ))
+        .unwrap()
+    })
 }
 
 fn xdefault_re() -> &'static Regex {
     RE_XDEFAULT.get_or_init(|| {
-        Regex::new(r#"(?s)<rdf:li[^>]*xml:lang="x-default"[^>]*>(.*?)</rdf:li>"#).unwrap()
+        Regex::new(&format!(
+            r#"(?s)<rdf:li\b{a}*?xml:lang\s*=\s*(?:"x-default"|'x-default'){a}*?>(.*?)</rdf:li>"#,
+            a = xmp::ATTR_SPAN
+        ))
+        .unwrap()
     })
 }
 
-fn element_re(prefix: &str, name: &str) -> Regex {
+/// Whole-element pattern for a structured property. `prefixes` is a regex
+/// alternation of already-escaped prefixes.
+fn element_re(prefixes: &str, name: &str) -> Regex {
     Regex::new(&format!(
-        r"(?s)<{p}:{n}(?:\s[^>]*)?>.*?</{p}:{n}\s*>|<{p}:{n}\s*/>",
-        p = regex::escape(prefix),
-        n = regex::escape(name)
+        r"(?s)<(?:{p}):{n}(?:\s{a})?>.*?</(?:{p}):{n}\s*>|<(?:{p}):{n}(?:\s{a})?/>",
+        p = prefixes,
+        n = regex::escape(name),
+        a = xmp::ATTR_SPAN
     ))
     .unwrap()
 }
 
-/// The compiled pattern for one TABLE row: the property pattern for
-/// `Kind::Simple`, the element pattern for the structured kinds. A row's
-/// pattern depends only on the row, so all of them are built once.
-struct FieldRes {
-    re: Regex,
+/// The pattern for one TABLE row in this document: the property pattern
+/// for `Kind::Simple`, the element pattern for the structured kinds.
+/// Prefix-aware — the row's canonical prefix plus any prefix the document
+/// binds to the same namespace — so a field written under a foreign
+/// prefix is read and updated, not duplicated. Compiled patterns are
+/// cached by text in xmp::cached_re.
+fn field_re(text: &str, prefix: &str, ns: &str, name: &str, kind: Kind) -> Regex {
+    let alt = xmp::prefix_alt(&xmp::prefixes_for(text, ns, &[prefix]));
+    match kind {
+        Kind::Simple => xmp::cached_re(&xmp::prop_pattern(&alt, name)).expect("valid regex"),
+        _ => element_re(&alt, name),
+    }
 }
-
-static FIELD_RES: LazyLock<Vec<FieldRes>> = LazyLock::new(|| {
-    TABLE
-        .iter()
-        .map(|(_, prefix, _, name, kind)| FieldRes {
-            re: match kind {
-                Kind::Simple => Regex::new(&xmp::prop_pattern(prefix, name)).unwrap(),
-                _ => element_re(prefix, name),
-            },
-        })
-        .collect()
-});
 
 /// Read IPTC fields from sidecar or packet text.
 /// Fields present in `text` but empty: cleared on purpose (see [`apply`]).
@@ -374,28 +382,28 @@ pub fn cleared(text: &str) -> Vec<Field> {
 pub fn cleared_with(text: &str, parsed: &Iptc) -> Vec<Field> {
     TABLE
         .iter()
-        .zip(FIELD_RES.iter())
-        .filter(|((f, ..), res)| {
-            res.re.is_match(text)
+        .filter(|(f, prefix, ns, name, kind)| {
+            field_re(text, prefix, ns, name, *kind).is_match(text)
                 && parsed
                     .get(*f)
                     .is_none_or(|v| v.iter().all(|s| s.is_empty()))
         })
-        .map(|((f, ..), _)| *f)
+        .map(|(f, ..)| *f)
         .collect()
 }
 
 pub fn parse(text: &str) -> Iptc {
     let mut out = Iptc::default();
-    for ((f, _, _, _, kind), res) in TABLE.iter().zip(FIELD_RES.iter()) {
+    for (f, prefix, ns, name, kind) in TABLE {
+        let re = field_re(text, prefix, ns, name, *kind);
         match kind {
             Kind::Simple => {
-                if let Some(v) = xmp::value_of(&res.re, text) {
+                if let Some(v) = xmp::value_of(&re, text) {
                     out.set(*f, vec![v]);
                 }
             }
             Kind::Alt | Kind::Seq | Kind::Bag => {
-                if let Some(m) = res.re.find(text) {
+                if let Some(m) = re.find(text) {
                     let inner = m.as_str();
                     let items: Vec<String> = li_re()
                         .captures_iter(inner)
@@ -491,7 +499,12 @@ fn set_structured(
     items: Option<&[String]>,
 ) -> Result<(), XmpError> {
     let prefix_used = xmp::declared_prefix(text, ns).unwrap_or_else(|| prefix.to_string());
-    let re = element_re(&prefix_used, name);
+    // Search under the canonical prefix too: an element written before a
+    // prefix rebinding must be replaced, not joined by a second copy.
+    let re = element_re(
+        &xmp::prefix_alt(&xmp::prefixes_for(text, ns, &[prefix])),
+        name,
+    );
     if let Some(m) = re.find(text) {
         let range = m.range();
         // Also eat the whitespace before the element so removal leaves no blank line.
@@ -570,6 +583,45 @@ pub fn satisfies(want: &Iptc, got: &Iptc) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_quoted_and_foreign_prefix_fields_read_and_update() {
+        // Single-quoted simple attribute, single-quoted xml:lang, and the
+        // Dublin Core namespace bound to a non-canonical prefix.
+        let t = r#"<rdf:Description rdf:about=""
+    xmlns:dublin='http://purl.org/dc/elements/1.1/'
+    xmlns:photoshop='http://ns.adobe.com/photoshop/1.0/'
+    photoshop:Headline='Old headline'>
+   <dublin:description><rdf:Alt><rdf:li xml:lang='x-default'>Old caption.</rdf:li></rdf:Alt></dublin:description>
+  </rdf:Description>"#;
+        let back = parse(t);
+        assert_eq!(back.headline.as_deref(), Some("Old headline"));
+        assert_eq!(back.description.as_deref(), Some("Old caption."));
+        let out = apply(
+            t,
+            &Iptc {
+                headline: Some("New headline".into()),
+                description: Some("New caption.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains(r#"photoshop:Headline="New headline""#),
+            "{out}"
+        );
+        assert_eq!(out.matches("photoshop:Headline").count(), 1);
+        assert!(out.contains("New caption."), "{out}");
+        assert_eq!(
+            out.matches(":description").count(),
+            2,
+            "one description element (open + close), updated under its own prefix: {out}"
+        );
+        assert!(out.contains("<dublin:description>"), "{out}");
+        let back = parse(&out);
+        assert_eq!(back.headline.as_deref(), Some("New headline"));
+        assert_eq!(back.description.as_deref(), Some("New caption."));
+    }
 
     #[test]
     fn gps_round_trips_through_xmp_notation() {

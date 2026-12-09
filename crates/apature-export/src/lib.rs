@@ -1174,7 +1174,16 @@ pub fn export(
                 // that no longer parses), do not ship it unchanged: viewers
                 // would turn the already-turned image again. Build the
                 // clean block instead and say why.
-                if exif_write::patch_for_export(&mut block, width, height) {
+                if exif_write::patch_for_export(
+                    &mut block,
+                    width,
+                    height,
+                    iptc.creator
+                        .as_ref()
+                        .and_then(|c| c.first())
+                        .map(String::as_str),
+                    iptc.copyright.as_deref(),
+                ) {
                     segs.push(app1(b"Exif\0\0", &block)?);
                     exif_source = ExifSource::Copied;
                 } else {
@@ -1790,6 +1799,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!((o.width, o.height), (180, 90));
+    }
+
+    /// A camera EXIF block with a thumbnail chain, GPS and stale rights:
+    /// IFD0 { Orientation 6, Artist, Copyright, GPSIFD } → IFD1 { thumb }.
+    fn leaky_exif_block() -> Vec<u8> {
+        fn entry(b: &mut Vec<u8>, tag: u16, typ: u16, count: u32, val: [u8; 4]) {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&typ.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            b.extend_from_slice(&val);
+        }
+        let mut b = b"II\x2A\x00\x08\x00\x00\x00".to_vec();
+        b.extend_from_slice(&4u16.to_le_bytes());
+        entry(&mut b, 0x0112, 3, 1, [6, 0, 0, 0]);
+        entry(&mut b, 0x013B, 2, 17, 110u32.to_le_bytes());
+        entry(&mut b, 0x8298, 2, 22, 128u32.to_le_bytes());
+        entry(&mut b, 0x8825, 4, 1, 62u32.to_le_bytes());
+        b.extend_from_slice(&80u32.to_le_bytes()); // IFD1 at 80
+        assert_eq!(b.len(), 62);
+        b.extend_from_slice(&1u16.to_le_bytes()); // GPS IFD at 62
+        entry(&mut b, 0x0002, 5, 3, 150u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(b.len(), 80);
+        b.extend_from_slice(&2u16.to_le_bytes()); // IFD1 at 80
+        entry(&mut b, 0x0201, 4, 1, 174u32.to_le_bytes());
+        entry(&mut b, 0x0202, 4, 1, 4u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(b.len(), 110);
+        b.extend_from_slice(b"Old Photographer\0"); // 110..127
+        b.push(0);
+        assert_eq!(b.len(), 128);
+        b.extend_from_slice(b"Copyright Old Camera\0"); // 128..149
+        b.push(0); // pad to the declared 22-byte allocation
+        for (n, d) in [(37u32, 1u32), (20, 1), (3000, 100)] {
+            b.extend_from_slice(&n.to_le_bytes());
+            b.extend_from_slice(&d.to_le_bytes());
+        }
+        assert_eq!(b.len(), 174);
+        b.extend_from_slice(b"THMB");
+        b
+    }
+
+    #[test]
+    fn a_copied_exif_export_carries_no_thumbnail_gps_or_stale_rights() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("leaky.jpg");
+        let img = Rgb {
+            width: 400,
+            height: 200,
+            data: (0..400 * 200 * 3).map(|i| (i % 251) as u8).collect(),
+        };
+        let plain = apature_preview::decode::encode_jpeg(&img, 85).unwrap();
+        let seg = app1(b"Exif\0\0", &leaky_exif_block()).unwrap();
+        std::fs::write(&src, splice_after_app0(&plain, &[seg])).unwrap();
+        let out = dir.path().join("out.jpg");
+        let o = export(&item_for(&src), &sample_iptc(), &Settings::default(), &out).unwrap();
+        assert_eq!(
+            o.exif,
+            ExifSource::Copied,
+            "the block was sanitised, not dropped"
+        );
+        let bytes = std::fs::read(&out).unwrap();
+        let segs = header_segments(&bytes).unwrap();
+        let exif_seg = segs.iter().find(|s| is_exif_segment(&bytes, s)).unwrap();
+        let block = &exif_seg.payload(&bytes)[6..];
+        let (t, first) = apature_core::tiff::Tiff::parse(block).unwrap();
+        let ifd0 = t.read_ifd(first).unwrap();
+        assert_eq!(ifd0.next, 0, "no IFD1 thumbnail chain in the export");
+        let gps = ifd0.get(0x8825).unwrap();
+        assert_eq!((gps.count, t.u32(gps.pos)), (0, Ok(0)), "GPS unreachable");
+        assert_eq!(
+            t.ascii(ifd0.get(0x013B).unwrap()).as_deref(),
+            Some("Caleb"),
+            "Artist matches the written IPTC creator"
+        );
+        assert_eq!(
+            t.ascii(ifd0.get(0x8298).unwrap()).as_deref(),
+            Some("© 2026 Example Press"),
+            "Copyright matches the written IPTC"
+        );
+        assert_eq!(exif::from_bytes(block).unwrap().orientation, 1);
     }
 
     #[test]

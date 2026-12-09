@@ -8,7 +8,6 @@ description = "Embedded-JPEG preview extraction, decoding and thumbnail caching"
 [dependencies]
 apature-core.workspace = true
 thiserror.workspace = true
-memmap2.workspace = true
 jpeg-decoder.workspace = true
 image = { workspace = true, features = ["png", "tiff"] }
 

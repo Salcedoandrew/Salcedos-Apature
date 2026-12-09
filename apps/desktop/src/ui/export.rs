@@ -231,15 +231,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
                         if let Some(r) = &app.deliver.running {
                             let sent = r.statuses.iter().filter(|s| **s == super::super::deliver_job::Status::Sent).count();
                             let failed = r.statuses.iter().filter(|s| **s == super::super::deliver_job::Status::Failed).count();
+                            let cancelled = r.statuses.iter().filter(|s| **s == super::super::deliver_job::Status::Cancelled).count();
                             let secs = r.started.elapsed().as_secs_f64().max(0.001);
                             let line = if r.done.is_some() {
-                                format!("{sent} of {} sent to {} · {failed} failed", r.files.len(), r.target)
+                                format!("{sent} of {} sent to {} · {failed} failed · {cancelled} cancelled", r.files.len(), r.target)
+                            } else if r.cancelling {
+                                format!("Cancelling delivery to {} · {sent} of {} sent", r.target, r.files.len())
                             } else {
                                 format!("Sending to {} · {sent} of {} · {:.0} MB/s", r.target, r.files.len(), r.bytes as f64 / secs / 1e6)
                             };
                             ui.label(RichText::new(line).size(12.0).color(if failed > 0 { t.reject } else { t.text2 }));
-                            for e in r.errors.iter().flatten().take(3) {
+                            for e in r.errors.iter().flatten().filter(|e| e.as_str() != apature_deliver::CANCELLED).take(3) {
                                 ui.label(RichText::new(e).size(10.5).color(t.reject));
+                            }
+                            if r.done.is_none() && !r.cancelling && ui.button("Cancel delivery").clicked() {
+                                cmds.push(Command::DeliverCancel);
                             }
                             if r.done.is_some() && failed > 0 && ui.button(format!("Resend {failed} failed")).clicked() {
                                 cmds.push(Command::DeliverResendFailed);

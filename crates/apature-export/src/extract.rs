@@ -393,9 +393,26 @@ fn with_metadata(
     let mut add: Vec<Vec<u8>> = Vec::new();
     let own_exif = segs.iter().find(|s| is_exif_segment(jpeg, s));
     let exif_block = if opts.keep_exif {
+        // The preview's own EXIF may carry a thumbnail chain and GPS from
+        // the camera; sanitise before it rides along, keeping the
+        // extracted picture's orientation. A block that cannot be
+        // sanitised falls back to the minimal one below.
         let copied = own_exif
             .map(|s| s.payload(jpeg)[6..].to_vec())
-            .and_then(|mut b| exif_write::set_orientation(&mut b, orientation).then_some(b));
+            .and_then(|mut b| {
+                exif_write::sanitise_copied(
+                    &mut b,
+                    orientation,
+                    None,
+                    fields
+                        .creator
+                        .as_ref()
+                        .and_then(|c| c.first())
+                        .map(String::as_str),
+                    fields.copyright.as_deref(),
+                )
+                .then_some(b)
+            });
         match copied {
             Some(b) => b,
             None => exif_write::minimal_oriented(
@@ -831,6 +848,64 @@ mod tests {
         assert_eq!(Some(m), local_time("2026:10:06 14:03:11"));
         // The RAW is untouched.
         assert_eq!(fs::read(&raw).unwrap(), raw_before);
+    }
+
+    #[test]
+    fn a_previews_own_exif_is_sanitised_before_it_rides_along() {
+        // The preview inside the RAW carries its own camera EXIF with a
+        // thumbnail chain and GPS. Extracting must not pass either along.
+        let d = tempfile::tempdir().unwrap();
+        let leaky = {
+            fn entry(b: &mut Vec<u8>, tg: u16, typ: u16, count: u32, val: [u8; 4]) {
+                b.extend_from_slice(&tg.to_le_bytes());
+                b.extend_from_slice(&typ.to_le_bytes());
+                b.extend_from_slice(&count.to_le_bytes());
+                b.extend_from_slice(&val);
+            }
+            let mut b = b"II\x2A\x00\x08\x00\x00\x00".to_vec();
+            b.extend_from_slice(&2u16.to_le_bytes());
+            entry(&mut b, tag::ORIENTATION, 3, 1, [6, 0, 0, 0]);
+            entry(&mut b, 0x8825, 4, 1, 38u32.to_le_bytes());
+            b.extend_from_slice(&56u32.to_le_bytes()); // IFD1 at 56
+            assert_eq!(b.len(), 38);
+            b.extend_from_slice(&1u16.to_le_bytes()); // GPS IFD at 38
+            entry(&mut b, 0x0002, 5, 3, 86u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            assert_eq!(b.len(), 56);
+            b.extend_from_slice(&2u16.to_le_bytes()); // IFD1 at 56
+            entry(&mut b, 0x0201, 4, 1, 110u32.to_le_bytes());
+            entry(&mut b, 0x0202, 4, 1, 4u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            assert_eq!(b.len(), 86);
+            for (n, dn) in [(37u32, 1u32), (20, 1), (3000, 100)] {
+                b.extend_from_slice(&n.to_le_bytes());
+                b.extend_from_slice(&dn.to_le_bytes());
+            }
+            assert_eq!(b.len(), 110);
+            b.extend_from_slice(b"THMB");
+            b
+        };
+        let seg = app1(b"Exif\0\0", &leaky).unwrap();
+        let jpeg = crate::splice_after_app0(&preview_jpeg(), &[seg]);
+        let raw = d.path().join("DSC_0002.NEF");
+        fake_nef(&raw, &jpeg);
+        let items = shoot(d.path());
+        let out = run(&items, None, &ExtractOptions::default());
+        assert!(out.skipped.is_empty(), "{:?}", out.skipped);
+        let got = fs::read(&out.extracted[0].1).unwrap();
+        let segs = header_segments(&got).unwrap();
+        let exif_seg = segs.iter().find(|s| is_exif_segment(&got, s)).unwrap();
+        let block = &exif_seg.payload(&got)[6..];
+        let (t, first) = Tiff::parse(block).unwrap();
+        let ifd0 = t.read_ifd(first).unwrap();
+        assert_eq!(ifd0.next, 0, "no thumbnail chain on the extract");
+        let gps = ifd0.get(0x8825).unwrap();
+        assert_eq!((gps.count, t.u32(gps.pos)), (0, Ok(0)), "GPS unreachable");
+        assert_eq!(
+            exif::from_bytes(block).unwrap().orientation,
+            6,
+            "the extracted picture keeps its orientation"
+        );
     }
 
     #[test]
