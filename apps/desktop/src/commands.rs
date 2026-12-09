@@ -171,6 +171,8 @@ pub enum Command {
     DeliverTest(String),
     /// Send again only the files that failed in the last delivery.
     DeliverResendFailed,
+    /// Cancel the running delivery.
+    DeliverCancel,
     SetWorkspace(Workspace),
     ZoomIn,
     ZoomOut,
@@ -254,6 +256,7 @@ impl Command {
             Command::DeliverLast => "file.deliver".into(),
             Command::DeliverTest(n) => format!("delivery.test.{n}"),
             Command::DeliverResendFailed => "file.deliver.resend".into(),
+            Command::DeliverCancel => "file.deliver.cancel".into(),
             Command::SetWorkspace(w) => format!("view.workspace.{}", w.label().to_lowercase()),
             Command::SelectAll => "edit.selectall".into(),
             Command::SelectNone => "edit.selectnone".into(),
@@ -330,6 +333,7 @@ impl Command {
             "image.crop.clear" => Command::CropClear,
             "file.deliver" => Command::DeliverLast,
             "file.deliver.resend" => Command::DeliverResendFailed,
+            "file.deliver.cancel" => Command::DeliverCancel,
             "view.workspace.sheet" => Command::SetWorkspace(Workspace::Sheet),
             "view.workspace.preview" => Command::SetWorkspace(Workspace::Preview),
             "view.workspace.caption" => Command::SetWorkspace(Workspace::Caption),

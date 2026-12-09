@@ -18,6 +18,7 @@ All notable, user-visible changes. Versions follow semantic versioning;
 - Sidecars written by other tools are read and edited correctly even when they use single-quoted values, bind a namespace to an unusual prefix, or write a property as an empty element: marks and captions update in place instead of being missed or duplicated.
 - Writing marks or captions into a photo or sidecar now keeps the file's permissions (a private or read-only file stays that way), writes through symlinks to the real photo instead of replacing the link, and keeps hardlinked copies in sync.
 - A photo file that is truncated or whose drive drops out while it is being read now reports an error instead of crashing the app.
+- Delivery to an unreachable or stalled server now gives up with a clear error instead of hanging forever, a delivery in progress can be cancelled, and testing a delivery destination no longer freezes the app while it waits.
 
 ## [0.2.2] — 2026-12-06
 

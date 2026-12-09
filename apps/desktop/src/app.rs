@@ -368,6 +368,8 @@ pub struct DeliverState {
     pub last_outputs: Vec<PathBuf>,
     /// Result line for the Settings test button.
     pub test_result: Option<String>,
+    /// Target whose connection test is running off-thread, if any.
+    pub testing: Option<String>,
     /// Password drafts per target name (Settings), never saved to prefs.
     pub pw_drafts: HashMap<String, String>,
     /// Target picked on the Export sheet for a one-off send.
@@ -3016,6 +3018,16 @@ impl App {
 
     fn drain_deliver(&mut self) {
         while let Some(msg) = self.deliver_jobs.try_recv() {
+            if let DMsg::TestDone { name, result } = msg {
+                if self.deliver.testing.as_deref() == Some(name.as_str()) {
+                    self.deliver.testing = None;
+                }
+                self.deliver.test_result = Some(match result {
+                    Ok(()) => format!("{name}: connected and logged in"),
+                    Err(e) => format!("{name}: {e}"),
+                });
+                continue;
+            }
             let Some(r) = self.deliver.running.as_mut() else {
                 continue;
             };
@@ -3050,15 +3062,26 @@ impl App {
                 }
                 DMsg::Event(apature_deliver::Event::Failed { index, error }) => {
                     if let Some(s) = r.statuses.get_mut(index) {
-                        *s = DStatus::Failed;
+                        *s = if error == apature_deliver::CANCELLED {
+                            DStatus::Cancelled
+                        } else {
+                            DStatus::Failed
+                        };
                     }
                     if let Some(e) = r.errors.get_mut(index) {
                         *e = Some(error);
                     }
                 }
                 DMsg::Event(apature_deliver::Event::Finished) => {}
+                DMsg::TestDone { .. } => unreachable!("handled above"),
                 DMsg::Done(result) => {
                     self.status = match &result {
+                        Ok(rep) if rep.cancelled => format!(
+                            "Delivery to {} cancelled · {} of {} sent",
+                            r.target,
+                            rep.sent,
+                            r.files.len()
+                        ),
                         Ok(rep) if rep.failed.is_empty() => format!(
                             "Sent {} files to {} · {:.0} MB in {:.0} s",
                             rep.sent,
@@ -3075,7 +3098,8 @@ impl App {
                         ),
                         Err(e) => format!("Delivery to {} failed: {e}", r.target),
                     };
-                    let kind = if matches!(&result, Ok(rep) if rep.failed.is_empty()) {
+                    let kind = if matches!(&result, Ok(rep) if rep.failed.is_empty() || rep.cancelled)
+                    {
                         ui::toasts::Kind::Info
                     } else {
                         ui::toasts::Kind::Error
@@ -5067,15 +5091,27 @@ impl App {
                 }
             }
             Command::DeliverTest(name) => {
+                // Off the UI thread: a hung server must not freeze the
+                // window. One test at a time; clicks while one runs are
+                // ignored.
+                if self.deliver.testing.is_some() {
+                    return;
+                }
                 let Some(t) = self.prefs.delivery.iter().find(|t| t.name == name).cloned() else {
                     return;
                 };
                 let secret = Platform::secret_get(&t.name).unwrap_or_default();
-                self.deliver.test_result =
-                    Some(match apature_deliver::test_connection(&t, &secret) {
-                        Ok(()) => format!("{}: connected and logged in", t.name),
-                        Err(e) => format!("{}: {e}", t.name),
-                    });
+                self.deliver.testing = Some(t.name.clone());
+                self.deliver.test_result = Some(format!("{}: testing…", t.name));
+                self.deliver_jobs.test(t, secret);
+            }
+            Command::DeliverCancel => {
+                if let Some(r) = self.deliver.running.as_mut() {
+                    if r.done.is_none() {
+                        r.cancel();
+                        self.status = format!("Cancelling delivery to {}…", r.target);
+                    }
+                }
             }
             Command::SaveCaptionAndNext => {
                 self.save_caption(true);

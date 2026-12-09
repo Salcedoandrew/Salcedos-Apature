@@ -543,7 +543,8 @@ fn body(app: &mut App, ctx: &egui::Context, t: &Theme, cmds: &mut Vec<Command>) 
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.button("Test connection").clicked() {
+                            let testing = app.deliver.testing.is_some();
+                            if ui.add_enabled(!testing, egui::Button::new(if testing { "Testing…" } else { "Test connection" })).clicked() {
                                 cmds.push(Command::DeliverTest(old_name.clone()));
                             }
                             if ui.button("Remove").clicked() {

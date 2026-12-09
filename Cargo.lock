@@ -250,6 +250,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "tempfile",
  "tray-icon",
  "ureq",
  "walkdir",

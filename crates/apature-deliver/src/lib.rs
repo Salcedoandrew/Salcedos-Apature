@@ -5,9 +5,11 @@
 //! when complete, so a desk's watch folder never picks up a half file.
 
 use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +78,50 @@ pub struct Report {
     pub failed: Vec<(PathBuf, String)>,
     pub bytes: u64,
     pub elapsed_secs: f64,
+    /// The send was cancelled: unsent files are in `failed` with reason
+    /// "cancelled", which the UI shows distinctly from real failures.
+    pub cancelled: bool,
 }
+
+/// Network timeouts for a delivery. Production defaults: 10 s to connect,
+/// 30 s for any single read or write, so a hung server produces an error
+/// instead of stalling a delivery (or the Settings test button) forever.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    pub connect: Duration,
+    pub io: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Timeouts {
+            connect: Duration::from_secs(10),
+            io: Duration::from_secs(30),
+        }
+    }
+}
+
+/// A cancellation flag shared between the UI and a running send. Cheap to
+/// clone; [`CancelToken::cancel`] from any thread stops the send at the
+/// next file, retry, or chunk boundary.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        CancelToken(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+pub const CANCELLED: &str = "cancelled";
 
 /// The remote path for a local file: `dir` + the file name, with `/` joins.
 pub fn remote_path(dir: &str, local: &Path) -> String {
@@ -93,14 +138,20 @@ pub fn remote_path(dir: &str, local: &Path) -> String {
 }
 
 trait Remote {
-    fn put(&mut self, local: &Path, remote: &str) -> Result<u64, String>;
+    fn put(&mut self, local: &Path, remote: &str, cancel: &CancelToken) -> Result<u64, String>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String>;
 }
 
 struct Ftp(suppaftp::NativeTlsFtpStream);
 
 impl Remote for Ftp {
-    fn put(&mut self, local: &Path, remote: &str) -> Result<u64, String> {
+    fn put(&mut self, local: &Path, remote: &str, cancel: &CancelToken) -> Result<u64, String> {
+        if cancel.is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        // suppaftp streams the file itself, so there is no chunk boundary
+        // to check mid-file; the io timeout bounds a stalled transfer,
+        // and the send loop checks the token before the next file.
         let mut f = std::fs::File::open(local).map_err(|e| e.to_string())?;
         let n = self.0.put_file(remote, &mut f).map_err(|e| e.to_string())?;
         Ok(n)
@@ -116,7 +167,7 @@ struct Sftp {
 }
 
 impl Remote for Sftp {
-    fn put(&mut self, local: &Path, remote: &str) -> Result<u64, String> {
+    fn put(&mut self, local: &Path, remote: &str, cancel: &CancelToken) -> Result<u64, String> {
         let mut src = std::fs::File::open(local).map_err(|e| e.to_string())?;
         let mut dst = self
             .sftp
@@ -125,6 +176,9 @@ impl Remote for Sftp {
         let mut buf = vec![0u8; 1 << 16];
         let mut total = 0u64;
         loop {
+            if cancel.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
             let n = src.read(&mut buf).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
@@ -148,7 +202,7 @@ impl Remote for Sftp {
 struct LocalFolder;
 
 impl Remote for LocalFolder {
-    fn put(&mut self, local: &Path, remote: &str) -> Result<u64, String> {
+    fn put(&mut self, local: &Path, remote: &str, cancel: &CancelToken) -> Result<u64, String> {
         let dst = Path::new(remote);
         if let Some(p) = dst.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -167,6 +221,9 @@ impl Remote for LocalFolder {
         let mut buf = vec![0u8; 1 << 16];
         let mut total = 0u64;
         loop {
+            if cancel.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
             let n = src.read(&mut buf).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
@@ -368,7 +425,36 @@ fn set_binary_type(result: Result<(), suppaftp::FtpError>, addr: &str) -> Result
     })
 }
 
+/// Resolve `addr` and open a TCP connection bounded by `timeout`, with
+/// read/write timeouts set for everything after.
+fn tcp_connect(addr: &str, timeouts: Timeouts) -> Result<TcpStream, DeliverError> {
+    let err = |e: std::io::Error| DeliverError::Connect(addr.to_string(), e.to_string());
+    let mut last: Option<std::io::Error> = None;
+    let addrs = addr.to_socket_addrs().map_err(err)?;
+    for a in addrs {
+        match TcpStream::connect_timeout(&a, timeouts.connect) {
+            Ok(s) => {
+                s.set_read_timeout(Some(timeouts.io)).map_err(err)?;
+                s.set_write_timeout(Some(timeouts.io)).map_err(err)?;
+                return Ok(s);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no address for host")
+    })))
+}
+
 fn connect(target: &Target, secret: &str) -> Result<Box<dyn Remote>, DeliverError> {
+    connect_timed(target, secret, Timeouts::default())
+}
+
+fn connect_timed(
+    target: &Target,
+    secret: &str,
+    timeouts: Timeouts,
+) -> Result<Box<dyn Remote>, DeliverError> {
     let addr = format!("{}:{}", target.host, target.port);
     match target.kind {
         Kind::Folder => {
@@ -419,8 +505,21 @@ fn connect(target: &Target, secret: &str) -> Result<Box<dyn Remote>, DeliverErro
             Ok(Box::new(LocalFolder))
         }
         Kind::Ftp | Kind::Ftps => {
-            let mut s = suppaftp::NativeTlsFtpStream::connect(&addr)
-                .map_err(|e| DeliverError::Connect(addr.clone(), e.to_string()))?;
+            // suppaftp 10 supports connect_timeout plus get_ref() timeouts
+            // and a passive-stream builder, so control and data
+            // connections are both bounded.
+            let stream = tcp_connect(&addr, timeouts)?;
+            let mut s = suppaftp::NativeTlsFtpStream::connect_with_stream(stream)
+                .map_err(|e| DeliverError::Connect(addr.clone(), e.to_string()))?
+                .passive_stream_builder(move |a| {
+                    let s = TcpStream::connect_timeout(&a, timeouts.connect)
+                        .map_err(suppaftp::FtpError::ConnectionError)?;
+                    s.set_read_timeout(Some(timeouts.io))
+                        .map_err(suppaftp::FtpError::ConnectionError)?;
+                    s.set_write_timeout(Some(timeouts.io))
+                        .map_err(suppaftp::FtpError::ConnectionError)?;
+                    Ok(s)
+                });
             if target.kind == Kind::Ftps {
                 let tls = suppaftp::native_tls::TlsConnector::new()
                     .map_err(|e| DeliverError::Connect(addr.clone(), e.to_string()))?;
@@ -443,10 +542,10 @@ fn connect(target: &Target, secret: &str) -> Result<Box<dyn Remote>, DeliverErro
             Ok(Box::new(Ftp(s)))
         }
         Kind::Sftp => {
-            let tcp = std::net::TcpStream::connect(&addr)
-                .map_err(|e| DeliverError::Connect(addr.clone(), e.to_string()))?;
+            let tcp = tcp_connect(&addr, timeouts)?;
             let mut sess = ssh2::Session::new()
                 .map_err(|e| DeliverError::Connect(addr.clone(), e.to_string()))?;
+            sess.set_timeout(timeouts.io.as_millis().min(u32::MAX as u128) as u32);
             sess.set_tcp_stream(tcp);
             let known = std::env::var_os("HOME")
                 .map(|h| Path::new(&h).join(".ssh/known_hosts"))
@@ -497,15 +596,54 @@ pub fn test_connection(target: &Target, secret: &str) -> Result<(), DeliverError
     connect(target, secret).map(|_| ())
 }
 
+/// [`test_connection`] with explicit timeouts (tests use short ones).
+pub fn test_connection_timed(
+    target: &Target,
+    secret: &str,
+    timeouts: Timeouts,
+) -> Result<(), DeliverError> {
+    connect_timed(target, secret, timeouts).map(|_| ())
+}
+
 /// Send every file; each lands under a per-process-unique `.name.part…`
 /// name and is renamed on completion.
 pub fn send(
     target: &Target,
     secret: &str,
     files: &[PathBuf],
+    on_event: impl FnMut(Event),
+) -> Result<Report, DeliverError> {
+    send_cancellable(target, secret, files, &CancelToken::new(), on_event)
+}
+
+/// [`send`] with a cancellation token. The token is checked before
+/// connecting, before each file, before each retry (the retry sleep is
+/// interruptible), and between chunks inside SFTP/folder puts. On
+/// cancel, unsent files are reported failed with reason
+/// [`CANCELLED`], `Report.cancelled` is set, and `Finished` still
+/// fires. Non-cancel failures keep the existing three-try behaviour.
+pub fn send_cancellable(
+    target: &Target,
+    secret: &str,
+    files: &[PathBuf],
+    cancel: &CancelToken,
     mut on_event: impl FnMut(Event),
 ) -> Result<Report, DeliverError> {
     let t0 = Instant::now();
+    let mut report = Report::default();
+    if cancel.is_cancelled() {
+        for (index, f) in files.iter().enumerate() {
+            report.failed.push((f.clone(), CANCELLED.into()));
+            on_event(Event::Failed {
+                index,
+                error: CANCELLED.into(),
+            });
+        }
+        report.cancelled = true;
+        report.elapsed_secs = t0.elapsed().as_secs_f64();
+        on_event(Event::Finished);
+        return Ok(report);
+    }
     let mut remote = connect(target, secret)?;
     // After cwd on FTP the folder is current, so names are relative there;
     // SFTP has no cwd, so names carry the folder.
@@ -513,8 +651,18 @@ pub fn send(
         Kind::Sftp | Kind::Folder => target.dir.clone(),
         _ => String::new(),
     };
-    let mut report = Report::default();
     for (index, f) in files.iter().enumerate() {
+        if cancel.is_cancelled() {
+            report.cancelled = true;
+            for (i, rest) in files.iter().enumerate().skip(index) {
+                report.failed.push((rest.clone(), CANCELLED.into()));
+                on_event(Event::Failed {
+                    index: i,
+                    error: CANCELLED.into(),
+                });
+            }
+            break;
+        }
         on_event(Event::Started { index });
         let final_name = remote_path(&base, f);
         // One part name per file for this process: the retry loop reuses
@@ -532,8 +680,21 @@ pub fn send(
         // dropped FTP data connection usually takes the control one with it.
         let mut result: Result<u64, String> = Err(String::new());
         for attempt in 1..=3u32 {
+            if cancel.is_cancelled() {
+                result = Err(CANCELLED.into());
+                break;
+            }
             if attempt > 1 {
-                std::thread::sleep(std::time::Duration::from_secs(attempt as u64));
+                // Interruptible backoff: a cancel during the sleep stops
+                // the retry instead of waiting it out.
+                let until = Instant::now() + Duration::from_secs(attempt as u64);
+                while Instant::now() < until && !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if cancel.is_cancelled() {
+                    result = Err(CANCELLED.into());
+                    break;
+                }
                 match connect(target, secret) {
                     Ok(r) => remote = r,
                     Err(e) => {
@@ -543,16 +704,20 @@ pub fn send(
                 }
             }
             result = remote
-                .put(f, &part)
+                .put(f, &part, cancel)
                 .and_then(|n| remote.rename(&part, &final_name).map(|_| n));
             match &result {
                 Ok(_) => break,
+                Err(e) if e == CANCELLED => break,
                 Err(e) => log::warn!(
                     "delivery try {attempt}/3 failed {} → {}: {e}",
                     f.display(),
                     target.host
                 ),
             }
+        }
+        if matches!(&result, Err(e) if e == CANCELLED) {
+            report.cancelled = true;
         }
         match result {
             Ok(n) => {
@@ -611,6 +776,86 @@ mod tests {
         assert_eq!(names, ["A.JPG", "B.JPG"], "no .part or probe files left");
         assert!(a.exists() && b.exists(), "originals stay");
         assert!(matches!(events.last(), Some(Event::Finished)));
+    }
+
+    #[test]
+    fn a_pre_cancelled_send_sends_nothing_and_reports_cancelled() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("A.JPG");
+        let b = t.path().join("B.JPG");
+        std::fs::write(&a, b"first").unwrap();
+        std::fs::write(&b, b"second").unwrap();
+        let desk = t.path().join("desk");
+        let target = folder_target(&desk);
+        let token = CancelToken::new();
+        token.cancel();
+        let mut events = Vec::new();
+        let r = send_cancellable(&target, "", &[a, b], &token, |e| events.push(e)).unwrap();
+        assert_eq!(r.sent, 0);
+        assert!(r.cancelled);
+        assert_eq!(r.failed.len(), 2);
+        assert!(r.failed.iter().all(|(_, e)| e == CANCELLED));
+        assert!(matches!(events.last(), Some(Event::Finished)));
+        assert!(!desk.join("A.JPG").exists(), "nothing was sent");
+    }
+
+    #[test]
+    fn cancelling_mid_send_stops_before_the_next_file() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("A.JPG");
+        let b = t.path().join("B.JPG");
+        std::fs::write(&a, b"first").unwrap();
+        std::fs::write(&b, b"second").unwrap();
+        let desk = t.path().join("desk");
+        let target = folder_target(&desk);
+        let token = CancelToken::new();
+        let stop = token.clone();
+        let r = send_cancellable(&target, "", &[a, b], &token, |e| {
+            if matches!(e, Event::Sent { index: 0, .. }) {
+                stop.cancel();
+            }
+        })
+        .unwrap();
+        assert_eq!(r.sent, 1);
+        assert!(r.cancelled);
+        assert_eq!(r.failed.len(), 1);
+        assert_eq!(r.failed[0].1, CANCELLED);
+        assert!(desk.join("A.JPG").exists());
+        assert!(
+            !desk.join("B.JPG").exists(),
+            "the second file never started"
+        );
+    }
+
+    #[test]
+    fn a_hung_server_times_out_instead_of_stalling() {
+        // 10.255.255.1 is non-routable: the connect either times out at
+        // our budget or fails fast as unreachable — either way it must
+        // come back as a Connect error well inside the budget.
+        let target = Target {
+            name: "hung".into(),
+            kind: Kind::Sftp,
+            host: "10.255.255.1".into(),
+            port: 22,
+            user: "me".into(),
+            dir: String::new(),
+            key_file: None,
+        };
+        let t0 = Instant::now();
+        let got = test_connection_timed(
+            &target,
+            "",
+            Timeouts {
+                connect: Duration::from_millis(300),
+                io: Duration::from_millis(300),
+            },
+        );
+        assert!(matches!(got, Err(DeliverError::Connect(..))), "{got:?}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "connect returned in {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]
@@ -782,7 +1027,7 @@ mod tests {
         let part = out.path().join("part");
         std::os::unix::fs::symlink(&victim, &part).unwrap();
         let err = LocalFolder
-            .put(&src, part.to_str().unwrap())
+            .put(&src, part.to_str().unwrap(), &CancelToken::new())
             .expect_err("an existing part name must not be followed");
         assert!(!err.is_empty());
         assert_eq!(
