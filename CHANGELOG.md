@@ -3,7 +3,7 @@
 All notable, user-visible changes. Versions follow semantic versioning;
 0.x while the app is finding its shape.
 
-## [Unreleased]
+## [0.2.3] — 2026-12-09
 
 ### Fixed
 - Exporting a photo onto itself is now refused. An export whose output would land on the source photo, one of its variants, or its sidecar stops with an error instead of overwriting the original, even when overwrite is allowed.
