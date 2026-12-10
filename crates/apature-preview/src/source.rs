@@ -257,7 +257,6 @@ fn encode_rgb_thumbnail(data: &[u8]) -> Option<(EmbeddedJpeg, Vec<u8>)> {
 mod tests {
     use super::*;
 
-
     fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
         v.extend_from_slice(kind);
@@ -351,7 +350,10 @@ mod tests {
             );
             let c = src.best_for(640).unwrap();
             assert_eq!((c.width, c.height), (800, 560));
-            assert_eq!(src.largest().map(|c| (c.width, c.height)), Some((1000, 700)));
+            assert_eq!(
+                src.largest().map(|c| (c.width, c.height)),
+                Some((1000, 700))
+            );
             let dims: Vec<_> = src
                 .index
                 .as_ref()
@@ -390,7 +392,10 @@ mod tests {
             got.err().map(|e| e.to_string())
         );
         // The thumbnail preview before the cut still opens.
-        assert!(Source::open_for(&path, 640).unwrap().decode_for(640).is_ok());
+        assert!(Source::open_for(&path, 640)
+            .unwrap()
+            .decode_for(640)
+            .is_ok());
     }
 
     /// Every truncation point of a CR3 (header boxes included) gives a
@@ -424,14 +429,14 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
-                p.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("cr3"))
+                p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cr3"))
                     && !p.file_name().unwrap().to_string_lossy().starts_with("._")
             })
             .collect();
         files.sort();
         let step = (files.len() / max).max(1);
-        let (mut n, mut same, mut fallback, mut ranged_bytes, mut full_bytes) = (0, 0, 0, 0u64, 0u64);
+        let (mut n, mut same, mut fallback, mut ranged_bytes, mut full_bytes) =
+            (0, 0, 0, 0u64, 0u64);
         for p in files.iter().step_by(step).take(max) {
             n += 1;
             let full = Source::open(p).unwrap();
@@ -445,10 +450,18 @@ mod tests {
             let (a, b) = (full.best_for(640).unwrap(), r.best_for(640).unwrap());
             let la = full.largest().map(|c| (c.width, c.height));
             let lb = r.largest().map(|c| (c.width, c.height));
-            if full.bytes(a) == r.bytes(b) && (a.width, a.height) == (b.width, b.height) && la == lb {
+            if full.bytes(a) == r.bytes(b) && (a.width, a.height) == (b.width, b.height) && la == lb
+            {
                 same += 1;
             } else {
-                eprintln!("DIFF {}: full {:?}/{:?} ranged {:?}/{:?}", p.display(), a, la, b, lb);
+                eprintln!(
+                    "DIFF {}: full {:?}/{:?} ranged {:?}/{:?}",
+                    p.display(),
+                    a,
+                    la,
+                    b,
+                    lb
+                );
             }
         }
         eprintln!(

@@ -124,7 +124,11 @@ struct IoSlot<'a>(&'a IoSlots);
 impl IoSlots {
     /// A read slot; warm-up may not take the last one.
     fn acquire(&self, warm: bool) -> IoSlot<'_> {
-        let max = if warm { MAX_ORIGINAL_READS - 1 } else { MAX_ORIGINAL_READS };
+        let max = if warm {
+            MAX_ORIGINAL_READS - 1
+        } else {
+            MAX_ORIGINAL_READS
+        };
         let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         while *b >= max {
             b = self.cv.wait(b).unwrap_or_else(|e| e.into_inner());
@@ -316,26 +320,27 @@ fn worker_loop(s: Arc<Shared>) {
         // becomes a failed result for that photo, the queue is cleaned up
         // below exactly as for a normal result, and the worker carries on
         // with the next job.
-        let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&s, &job, warm))) {
-            Ok(done) => done,
-            Err(payload) => {
-                let msg = panic_message(&payload);
-                log::error!("decode panicked for {}: {msg}", job.path.display());
-                Done {
-                    idx: job.idx,
-                    kind: job.kind,
-                    generation: job.generation,
-                    path: job.path.clone(),
-                    result: Err(format!("decode panicked: {msg}")),
-                    io_error: false,
-                    exif: None,
-                    millis: 0.0,
-                    cache_hit: false,
-                    full: false,
-                    native: None,
+        let done =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&s, &job, warm))) {
+                Ok(done) => done,
+                Err(payload) => {
+                    let msg = panic_message(&payload);
+                    log::error!("decode panicked for {}: {msg}", job.path.display());
+                    Done {
+                        idx: job.idx,
+                        kind: job.kind,
+                        generation: job.generation,
+                        path: job.path.clone(),
+                        result: Err(format!("decode panicked: {msg}")),
+                        io_error: false,
+                        exif: None,
+                        millis: 0.0,
+                        cache_hit: false,
+                        full: false,
+                        native: None,
+                    }
                 }
-            }
-        };
+            };
         {
             let mut q = lock_queue(&s);
             q.inflight.remove(&(job.idx, job.kind));
@@ -512,7 +517,6 @@ mod tests {
         }
     }
 
-
     fn shared_with(cache: Option<ThumbCache>) -> Shared {
         let (tx, _rx) = unbounded();
         Shared {
@@ -561,7 +565,9 @@ mod tests {
             busy: Mutex::new(0),
             cv: Condvar::new(),
         };
-        let held: Vec<_> = (0..MAX_ORIGINAL_READS - 1).map(|_| io.acquire(true)).collect();
+        let held: Vec<_> = (0..MAX_ORIGINAL_READS - 1)
+            .map(|_| io.acquire(true))
+            .collect();
         assert_eq!(*io.busy.lock().unwrap(), MAX_ORIGINAL_READS - 1);
         let visible = io.acquire(false); // would block forever if warm took it
         assert_eq!(*io.busy.lock().unwrap(), MAX_ORIGINAL_READS);
