@@ -47,6 +47,8 @@ const WARM_MAX_PENDING: usize = 256;
 /// oldest entries are dropped at startup once this is exceeded.
 const THUMB_CACHE_BUDGET: u64 = 2 << 30;
 const PREVIEW_LRU: usize = 8;
+/// First preview for a photo just navigated to (Canon PRVW is 1620 px).
+const QUICK_PREVIEW_PX: u32 = 1620;
 
 /// Positions to preload around `pos` in a view of `len`, most urgent
 /// first: two ahead in the direction of travel, one behind, a third ahead.
@@ -4218,6 +4220,12 @@ impl App {
                             }
                             self.stats.decode_ms_total += done.millis;
                         }
+                        // A quick preview that lands after a bigger one is dropped.
+                        JobKind::Preview
+                            if self
+                                .previews
+                                .get(&done.idx)
+                                .is_some_and(|(_, have, _)| *have > rgb.long_side()) => {}
                         JobKind::Preview => {
                             self.previews
                                 .insert(done.idx, (tex, rgb.long_side(), done.full));
@@ -4318,6 +4326,15 @@ impl App {
                 return;
             }
         }
+        // The photo on screen with nothing yet: ask for the camera's
+        // screen-size preview first (CR3 PRVW, ~25 ms), sharp at fit; the
+        // full one is asked for on the next frame, once this one lands.
+        let long_side =
+            if prio == 0 && !self.previews.contains_key(&idx) && long_side > QUICK_PREVIEW_PX {
+                QUICK_PREVIEW_PX
+            } else {
+                long_side
+            };
         let it = &self.items[idx];
         self.pool.request(
             Job {

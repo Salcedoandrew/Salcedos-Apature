@@ -435,12 +435,20 @@ fn run(s: &Shared, job: &Job, warm: bool) -> Done {
         let rgb = src.decode_for(target)?;
         // The decoder stops at the nearest DCT scale at or above the target;
         // when it could not reach the target, this is everything the file has.
-        let full = job.kind == JobKind::Preview && rgb.long_side() <= job.long_side;
+        // Full when nothing larger exists: the decode stopped short of the
+        // target, or it already is the file's biggest preview at 1:1. A
+        // quick (PRVW-size) preview is never full, so the real one follows.
+        let full = job.kind == JobKind::Preview
+            && (rgb.long_side() < job.long_side
+                || native.is_none_or(|[w, h]| w.max(h) <= rgb.long_side()));
         let rgb = apature_preview::rotate(rgb, orientation);
         let rgb = match job.kind {
             JobKind::Thumb => apature_preview::thumbnail(&rgb, job.long_side),
-            // Never hand the GPU more than was asked for (texture limits).
-            JobKind::Preview if rgb.long_side() > job.long_side => {
+            // Never hand the GPU much more than was asked for (texture
+            // limits), but a decode within 1.5x of the target is kept as is:
+            // the box filter cost ~270 ms on a 3480 px CR3 preview, more than
+            // the decode, and the GPU scales it on screen for free.
+            JobKind::Preview if needs_downscale(rgb.long_side(), job.long_side) => {
                 apature_preview::thumbnail(&rgb, job.long_side)
             }
             JobKind::Preview => rgb,
@@ -482,6 +490,12 @@ fn run(s: &Shared, job: &Job, warm: bool) -> Done {
         full,
         native,
     }
+}
+
+/// A preview decode is shrunk on the CPU only when it is over 1.5x the
+/// requested size or over 8192 px (under every Apple GPU's 16384 limit).
+fn needs_downscale(got: u32, want: u32) -> bool {
+    got > want && (got > want.saturating_mul(3) / 2 || got > 8192)
 }
 
 /// Turn the stored size `native` to match the decoded (already upright)
@@ -577,6 +591,14 @@ mod tests {
     }
 
     #[test]
+    fn previews_skip_the_cpu_downscale_when_close_to_target() {
+        assert!(!needs_downscale(3480, 3024));
+        assert!(!needs_downscale(3000, 3024));
+        assert!(needs_downscale(6960, 3024));
+        assert!(needs_downscale(9000, 8500));
+    }
+
+    #[test]
     fn native_size_follows_the_turned_image() {
         // A portrait frame (EXIF 6/8): the stored preview is 6000×4000, the
         // decoded thumbnail is upright 213×320.
@@ -650,5 +672,138 @@ mod tests {
         assert_eq!(panic_message(&from_string), "explicit panic");
         let unknown: Box<dyn std::any::Any + Send> = Box::new(42u32);
         assert_eq!(panic_message(&unknown), "unknown panic");
+    }
+}
+
+/// Headless loupe-navigation timing on real files, mirroring what the
+/// preview view requests each frame (current at 0, `prefetch_plan` at 1..,
+/// `retain_previews`). `APATURE_CR3_DIR=... APATURE_NAV_HZ=4 cargo test
+/// --release -p apature nav_sim -- --ignored --nocapture`. Read-only.
+#[cfg(test)]
+mod nav_sim {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    }
+
+    #[test]
+    #[ignore]
+    fn nav_sim() {
+        let dir = std::env::var("APATURE_CR3_DIR").expect("APATURE_CR3_DIR");
+        let hz: f64 = env("APATURE_NAV_HZ", 4.0);
+        let steps: usize = env("APATURE_NAV_STEPS", 60);
+        let skip: usize = env("APATURE_SKIP", 0);
+        let fit: u32 = env("APATURE_FIT_PX", 3024);
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cr3")))
+            .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with("._"))
+            .collect();
+        files.sort();
+        let files: Vec<PathBuf> = files.into_iter().skip(skip).take(steps + 8).collect();
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .saturating_sub(1)
+            .clamp(2, 12);
+        let pool = Pool::new(egui::Context::default(), None, threads);
+        let quick: bool = env("APATURE_QUICK", 0u8) == 1;
+        let job = |idx: usize, long_side: u32| Job {
+            idx,
+            kind: JobKind::Preview,
+            path: files[idx].clone(),
+            size: None,
+            modified: None,
+            long_side,
+            orientation: Some(1),
+            generation: 0,
+        };
+        // idx -> long side shown (the "previews" map), and quick (sharp-enough) arrivals.
+        let mut have: HashMap<usize, (u32, bool)> = HashMap::new();
+        let mut lat: Vec<f64> = Vec::new();
+        let mut first_any: Vec<f64> = Vec::new();
+        let period = Duration::from_secs_f64(1.0 / hz);
+        let t_start = Instant::now();
+        for pos in 0..steps {
+            let t_nav = Instant::now();
+            let wanted: Vec<usize> = std::iter::once(pos)
+                .chain(crate::app::prefetch_plan(pos, files.len(), 1))
+                .collect();
+            let mut shown_full: Option<f64> = None;
+            let mut shown_any: Option<f64> = None; // first sharp (>=1600 px) image
+            let deadline = t_nav + period;
+            loop {
+                // One "frame": request what the view wants, then drain.
+                // The app's request_preview rule, plus the quick first ask.
+                for (i, &idx) in wanted.iter().enumerate() {
+                    let h = have.get(&idx).copied();
+                    let skip = h.is_some_and(|(l, full)| {
+                        full || l >= fit || (l >= 1600 && fit <= l * 5 / 4)
+                    });
+                    if !skip {
+                        let ls = if quick && i == 0 && h.is_none() {
+                            1620
+                        } else {
+                            fit
+                        };
+                        pool.request(job(idx, ls), i as u32);
+                    }
+                }
+                pool.retain_previews(&wanted);
+                while let Some(d) = pool.try_recv() {
+                    if let Ok(rgb) = &d.result {
+                        let long = rgb.width.max(rgb.height);
+                        let e = have.entry(d.idx).or_insert((0, false));
+                        if long >= e.0 {
+                            *e = (long, d.full);
+                        }
+                    }
+                }
+                let el = t_nav.elapsed().as_secs_f64() * 1000.0;
+                if shown_any.is_none() && have.get(&pos).is_some_and(|(l, _)| *l >= 1600) {
+                    shown_any = Some(el);
+                }
+                if shown_full.is_none() && have.get(&pos).is_some_and(|(l, f)| *f || *l >= fit) {
+                    shown_full = Some(el);
+                }
+                if Instant::now() >= deadline && shown_full.is_some() {
+                    break;
+                }
+                if el > 3000.0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8)); // ~120 fps frames
+            }
+            lat.push(shown_full.unwrap_or(3000.0));
+            first_any.push(shown_any.unwrap_or(3000.0));
+            have.retain(|k, _| *k + 8 > pos);
+        }
+        let stats = |v: &[f64]| {
+            let mut s = v.to_vec();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let at = |q: f64| s[((s.len() - 1) as f64 * q) as usize];
+            format!(
+                "p50 {:.0} ms, p90 {:.0} ms, max {:.0} ms",
+                at(0.5),
+                at(0.9),
+                at(1.0)
+            )
+        };
+        eprintln!(
+            "quick={quick} nav {hz}/s fit {fit}px threads {threads}: first open sharp {:.0} ms / full {:.0} ms; full preview after nav: {}; any preview: {}; zero-wait {}/{}; total {:.1}s",
+            first_any[0],
+            lat[0],
+            stats(&lat[1..]),
+            stats(&first_any[1..]),
+            lat[1..].iter().filter(|&&l| l < 20.0).count(),
+            lat.len() - 1,
+            t_start.elapsed().as_secs_f64()
+        );
     }
 }

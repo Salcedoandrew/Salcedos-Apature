@@ -546,3 +546,69 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod loupe_bench {
+    use super::*;
+    use std::time::Instant;
+
+    /// `APATURE_CR3_DIR=... cargo test --release -p apature-preview loupe_bench -- --ignored --nocapture`
+    /// Per-photo cost of a loupe preview job: open (whole vs ranged) and decode.
+    #[test]
+    #[ignore]
+    fn loupe_bench() {
+        let dir = std::env::var("APATURE_CR3_DIR").expect("APATURE_CR3_DIR");
+        let skip: usize = std::env::var("APATURE_SKIP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cr3")))
+            .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with("._"))
+            .collect();
+        files.sort();
+        for side in [1620u32, 3024] {
+            let (mut whole_o, mut ranged_o, mut dec, mut rot, mut thumb, mut n) =
+                (0f64, 0f64, 0f64, 0f64, 0f64, 0);
+            for p in files
+                .iter()
+                .skip(skip + if side == 1620 { 0 } else { 20 })
+                .take(20)
+            {
+                let t = Instant::now();
+                let w = Source::open(p).unwrap();
+                whole_o += t.elapsed().as_secs_f64();
+                drop(w);
+                let t = Instant::now();
+                let r = Source::open_for(p, side).unwrap();
+                ranged_o += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let rgb = r.decode_for(side).unwrap();
+                dec += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let rgb = crate::rotate(rgb, 6);
+                rot += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let small = crate::thumbnail(&rgb, side.min(3024) * 87 / 100);
+                thumb += t.elapsed().as_secs_f64();
+                let _ = small;
+                n += 1;
+                if n == 1 {
+                    eprintln!(
+                        "side {side}: picked {:?} -> {}x{}",
+                        r.best_for(side).map(|c| (c.width, c.height, c.length)),
+                        rgb.width,
+                        rgb.height
+                    );
+                }
+            }
+            let ms = |v: f64| v * 1000.0 / n as f64;
+            eprintln!(
+                "side {side}: n={n} whole-open {:.1} ms, ranged-open {:.1} ms, decode {:.1} ms, rotate {:.1} ms, box-downscale {:.1} ms",
+                ms(whole_o), ms(ranged_o), ms(dec), ms(rot), ms(thumb)
+            );
+        }
+    }
+}

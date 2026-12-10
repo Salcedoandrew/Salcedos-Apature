@@ -5,6 +5,10 @@ All notable, user-visible changes. Versions follow semantic versioning;
 
 ## [Unreleased]
 
+### Fixed
+- Moving through photos one by one is much faster. A full-screen preview used to spend about a quarter of a second being shrunk on the CPU to almost the same size; it is now handed to the screen as decoded, so the photos preloaded ahead of you are ready in time. Holding the arrow key at four photos a second, every photo now shows its full preview right away (before, only about a third did, and some took half a second).
+- Jumping to a photo that is not preloaded shows the camera's screen-size preview within a few hundredths of a second instead of the blurry thumbnail, and the full preview replaces it shortly after.
+
 ## [0.2.5] — 2026-12-10
 
 ### Fixed
