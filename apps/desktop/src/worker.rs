@@ -30,6 +30,9 @@ pub struct Job {
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
     pub long_side: u32,
+    /// The file's EXIF orientation from the folder scan, when known. A
+    /// cached thumbnail then needs nothing from the original file.
+    pub orientation: Option<u32>,
     /// Generation of the folder this job belongs to; stale results are dropped.
     pub generation: u64,
 }
@@ -83,6 +86,9 @@ struct Queue {
     inflight: HashSet<Key>,
     /// Warm jobs being decoded right now, so they can be capped.
     warm_running: usize,
+    /// Visible-row and preview jobs being decoded right now: warm-up waits
+    /// until the screen the user is looking at has finished.
+    visible_running: usize,
 }
 
 fn kind_u8(k: JobKind) -> u8 {
@@ -98,8 +104,42 @@ struct Shared {
     warm_cap: usize,
     cv: Condvar,
     cache: Option<ThumbCache>,
+    io: IoSlots,
     ctx: egui::Context,
     tx: Sender<Done>,
+}
+
+/// At most this many jobs read original files at once (fix 3): reads off
+/// a USB drive queue behind each other, and the visible screen should not
+/// wait behind warm-up.
+const MAX_ORIGINAL_READS: usize = 4;
+
+struct IoSlots {
+    busy: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct IoSlot<'a>(&'a IoSlots);
+
+impl IoSlots {
+    /// A read slot; warm-up may not take the last one.
+    fn acquire(&self, warm: bool) -> IoSlot<'_> {
+        let max = if warm { MAX_ORIGINAL_READS - 1 } else { MAX_ORIGINAL_READS };
+        let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *b >= max {
+            b = self.cv.wait(b).unwrap_or_else(|e| e.into_inner());
+        }
+        *b += 1;
+        IoSlot(self)
+    }
+}
+
+impl Drop for IoSlot<'_> {
+    fn drop(&mut self) {
+        let mut b = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        *b = b.saturating_sub(1);
+        self.0.cv.notify_all();
+    }
 }
 
 pub struct Pool {
@@ -116,6 +156,10 @@ impl Pool {
             warm_cap: threads.saturating_sub(1).max(1),
             cv: Condvar::new(),
             cache,
+            io: IoSlots {
+                busy: Mutex::new(0),
+                cv: Condvar::new(),
+            },
             ctx,
             tx,
         });
@@ -236,7 +280,9 @@ fn worker_loop(s: Arc<Shared>) {
                     // Warm-up work may not take the last thread. A thumbnail
                     // or preview that scrolls into view while a folder warms
                     // would otherwise wait for a whole decode to finish.
-                    if prio >= WARM_PRIO_BASE && q.warm_running >= s.warm_cap {
+                    if prio >= WARM_PRIO_BASE
+                        && (q.warm_running >= s.warm_cap || q.visible_running > 0)
+                    {
                         let (guard, _) =
                             s.cv.wait_timeout(q, Duration::from_millis(100))
                                 .unwrap_or_else(|e| e.into_inner());
@@ -255,6 +301,8 @@ fn worker_loop(s: Arc<Shared>) {
                         q.inflight.insert(key);
                         if prio >= WARM_PRIO_BASE {
                             q.warm_running += 1;
+                        } else {
+                            q.visible_running += 1;
                         }
                         break (job, prio >= WARM_PRIO_BASE);
                     }
@@ -268,7 +316,7 @@ fn worker_loop(s: Arc<Shared>) {
         // becomes a failed result for that photo, the queue is cleaned up
         // below exactly as for a normal result, and the worker carries on
         // with the next job.
-        let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&s, &job))) {
+        let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&s, &job, warm))) {
             Ok(done) => done,
             Err(payload) => {
                 let msg = panic_message(&payload);
@@ -293,6 +341,8 @@ fn worker_loop(s: Arc<Shared>) {
             q.inflight.remove(&(job.idx, job.kind));
             if warm {
                 q.warm_running = q.warm_running.saturating_sub(1);
+            } else {
+                q.visible_running = q.visible_running.saturating_sub(1);
             }
         }
         s.cv.notify_all();
@@ -325,41 +375,58 @@ fn sidecar_orientation(path: &std::path::Path, file_o: u32, rgb: Rgb) -> Rgb {
     apature_preview::rotate(apature_preview::rotate(rgb, edits::inverse(file_o)), o)
 }
 
-fn run(s: &Shared, job: &Job) -> Done {
+fn run(s: &Shared, job: &Job, warm: bool) -> Done {
     let t0 = Instant::now();
     let mut cache_hit = false;
     let key = ThumbCache::key(&job.path, job.size, job.modified, job.long_side);
 
     let mut native: Option<[u32; 2]> = None;
+    let mut file_o = job.orientation.unwrap_or(1);
     let result: Result<(Rgb, Option<ExifSummary>, bool), SourceError> = (|| {
-        let src = Source::open(&job.path)?;
-        // The thumbnail cache remembers the original's size, and scanning a
-        // RAW for its embedded JPEGs is the expensive part of a warm hit.
-        native = if job.kind == JobKind::Thumb {
-            s.cache.as_ref().and_then(|c| c.get_native(&key))
-        } else {
-            None
-        };
-        native = native.or_else(|| src.largest().map(|c| [c.width, c.height]));
-        let exif = apature_metadata::exif::from_bytes(src.data());
-        let orientation = exif.as_ref().map(|e| e.orientation).unwrap_or(1);
-
+        // Warm hit first: the cache holds the turned pixels and the
+        // original's size, so with the orientation known from the folder
+        // scan the original file is never opened.
         if job.kind == JobKind::Thumb {
             if let Some(c) = &s.cache {
                 if let Some(rgb) = c.get(&key) {
                     cache_hit = true;
+                    native = c.get_native(&key);
+                    let exif = match job.orientation {
+                        Some(_) => None,
+                        None => {
+                            let _slot = s.io.acquire(warm);
+                            apature_metadata::exif::read(&job.path).ok()
+                        }
+                    };
+                    if let Some(e) = &exif {
+                        file_o = e.orientation;
+                    }
                     return Ok((rgb, exif, false));
                 }
             }
         }
-
-        // Decode at twice the thumb size then box-filter down: sharper than
-        // taking the nearest DCT scale directly, still far cheaper than a
-        // full decode.
+        // Decode at twice the thumb size then box-filter down.
         let target = match job.kind {
             JobKind::Thumb => job.long_side * 2,
             JobKind::Preview => job.long_side,
         };
+        let (src, exif) = {
+            // Original-file reads are capped; decoding below is not.
+            let _slot = s.io.acquire(warm);
+            let src = Source::open_for(&job.path, target)?;
+            let exif = match job.orientation {
+                Some(_) => None,
+                None if src.is_ranged() => apature_metadata::exif::read(&job.path).ok(),
+                None => apature_metadata::exif::from_bytes(src.data()),
+            };
+            (src, exif)
+        };
+        native = src.largest().map(|c| [c.width, c.height]);
+        if let Some(e) = &exif {
+            file_o = e.orientation;
+        }
+        let orientation = file_o;
+
         let rgb = src.decode_for(target)?;
         // The decoder stops at the nearest DCT scale at or above the target;
         // when it could not reach the target, this is everything the file has.
@@ -388,7 +455,6 @@ fn run(s: &Shared, job: &Job) -> Done {
 
     let (result, exif, full, io_error) = match result {
         Ok((rgb, exif, full)) => {
-            let file_o = exif.as_ref().map(|e| e.orientation).unwrap_or(1);
             let rgb = sidecar_orientation(&job.path, file_o, rgb);
             native = native.map(|n| upright(n, [rgb.width, rgb.height]));
             (Ok(rgb), exif, full, false)
@@ -446,6 +512,64 @@ mod tests {
         }
     }
 
+
+    fn shared_with(cache: Option<ThumbCache>) -> Shared {
+        let (tx, _rx) = unbounded();
+        Shared {
+            q: Mutex::new(Queue::default()),
+            warm_cap: 1,
+            cv: Condvar::new(),
+            cache,
+            io: IoSlots {
+                busy: Mutex::new(0),
+                cv: Condvar::new(),
+            },
+            ctx: egui::Context::default(),
+            tx,
+        }
+    }
+
+    /// Reopening a folder: a cached thumbnail with the orientation known
+    /// from the scan never touches the original (here it does not exist).
+    #[test]
+    fn warm_thumb_hit_does_not_read_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ThumbCache::new(dir.path().join("thumbs")).unwrap();
+        let mut j = job(3, JobKind::Thumb);
+        j.path = dir.path().join("gone.CR3");
+        j.orientation = Some(6);
+        let key = ThumbCache::key(&j.path, j.size, j.modified, j.long_side);
+        let rgb = Rgb {
+            width: 2,
+            height: 3,
+            data: vec![128; 18],
+        };
+        cache.put(&key, &rgb).unwrap();
+        cache.put_native(&key, [4000, 6000]);
+        let s = shared_with(Some(cache));
+        let d = run(&s, &j, true);
+        assert!(d.cache_hit);
+        assert!(d.result.is_ok(), "{:?}", d.result.err());
+        assert_eq!(d.native, Some([4000, 6000]));
+        assert!(!j.path.exists());
+    }
+
+    /// Warm-up may take at most all-but-one original-read slot.
+    #[test]
+    fn warm_reads_leave_a_slot_for_the_screen() {
+        let io = IoSlots {
+            busy: Mutex::new(0),
+            cv: Condvar::new(),
+        };
+        let held: Vec<_> = (0..MAX_ORIGINAL_READS - 1).map(|_| io.acquire(true)).collect();
+        assert_eq!(*io.busy.lock().unwrap(), MAX_ORIGINAL_READS - 1);
+        let visible = io.acquire(false); // would block forever if warm took it
+        assert_eq!(*io.busy.lock().unwrap(), MAX_ORIGINAL_READS);
+        drop(visible);
+        drop(held);
+        assert_eq!(*io.busy.lock().unwrap(), 0);
+    }
+
     #[test]
     fn native_size_follows_the_turned_image() {
         // A portrait frame (EXIF 6/8): the stored preview is 6000×4000, the
@@ -463,6 +587,7 @@ mod tests {
             size: Some(0),
             modified: None,
             long_side: 100,
+            orientation: None,
             generation: 0,
         }
     }
@@ -477,6 +602,10 @@ mod tests {
                 warm_cap: 1,
                 cv: Condvar::new(),
                 cache: None,
+                io: IoSlots {
+                    busy: Mutex::new(0),
+                    cv: Condvar::new(),
+                },
                 ctx: egui::Context::default(),
                 tx,
             }),

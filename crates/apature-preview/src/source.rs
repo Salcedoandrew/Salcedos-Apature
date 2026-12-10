@@ -26,6 +26,11 @@ pub struct Source {
     /// A JPEG made from an uncompressed RGB thumbnail, for files with no
     /// JPEG preview (Hasselblad, Phase One). Its candidate is the only one.
     encoded: Option<Vec<u8>>,
+    /// Ranged sources ([`Source::open_for`] on CR3/RAF): every preview in the
+    /// file with file offsets, largest first. `data` then holds only the
+    /// preview chosen for the job and `candidates` only what is in it.
+    index: Option<Vec<EmbeddedJpeg>>,
+    bytes_read: u64,
 }
 
 /// Read a whole file in bounded chunks. Owned bytes, not a memory map:
@@ -36,6 +41,10 @@ pub struct Source {
 /// slices of the buffer exactly as it did on the map.
 fn read_owned(path: &Path) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
+    read_owned_from(&mut file)
+}
+
+fn read_owned_from(file: &mut File) -> io::Result<Vec<u8>> {
     let cap = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
     let mut data = Vec::with_capacity(cap);
     let mut chunk = [0u8; 1 << 20];
@@ -68,10 +77,48 @@ impl Source {
         }
         Ok(Source {
             path: path.to_path_buf(),
+            bytes_read: data.len() as u64,
             data,
             candidates,
             encoded,
+            index: None,
         })
+    }
+
+    /// Open for one decode at `long_side`: for CR3 and RAF read only the
+    /// box headers and the preview [`Source::best_for`] would pick, not the
+    /// whole RAW; every other file is read whole as by [`Source::open`].
+    /// A preview cut short by truncation is [`SourceError::Io`].
+    pub fn open_for(path: &Path, long_side: u32) -> Result<Self, SourceError> {
+        let io = |err| SourceError::Io {
+            path: path.into(),
+            err,
+        };
+        let mut file = File::open(path).map_err(io)?;
+        let len = file.metadata().map_err(io)?.len();
+        if let Some(r) = crate::ranged::open(&mut file, len, long_side).map_err(io)? {
+            return Ok(Source {
+                path: path.to_path_buf(),
+                data: r.data,
+                candidates: r.loaded,
+                encoded: None,
+                index: Some(r.index),
+                bytes_read: r.read,
+            });
+        }
+        drop(file);
+        Self::open(path)
+    }
+
+    /// Only a preview was read (see [`Source::open_for`]): `data()` is not
+    /// the whole file, so EXIF must come from elsewhere.
+    pub fn is_ranged(&self) -> bool {
+        self.index.is_some()
+    }
+
+    /// Bytes read from the file to build this source.
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read
     }
 
     pub fn path(&self) -> &Path {
@@ -95,8 +142,13 @@ impl Source {
         &self.candidates
     }
 
+    /// The biggest preview in the file (from the index for ranged sources;
+    /// its bytes may not be loaded, use it for its size).
     pub fn largest(&self) -> Option<&EmbeddedJpeg> {
-        self.candidates.first()
+        self.index
+            .as_ref()
+            .and_then(|i| i.first())
+            .or_else(|| self.candidates.first())
     }
 
     /// The smallest candidate whose long side is at least `long_side`, or
@@ -106,13 +158,16 @@ impl Source {
             .iter()
             .filter(|c| c.long_side() >= long_side)
             .min_by_key(|c| c.long_side())
-            .or_else(|| self.largest())
+            .or_else(|| self.candidates.first())
     }
 
     pub fn bytes(&self, c: &EmbeddedJpeg) -> &[u8] {
         match &self.encoded {
             Some(jpeg) => jpeg,
-            None => c.bytes(&self.data),
+            None => self
+                .data
+                .get(c.offset..c.offset.saturating_add(c.length))
+                .unwrap_or(&[]),
         }
     }
 
@@ -201,6 +256,213 @@ fn encode_rgb_thumbnail(data: &[u8]) -> Option<(EmbeddedJpeg, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn jpeg(w: u32, h: u32, shade: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([shade, 100, 200]));
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+            .encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        out
+    }
+
+    const CANON: [u8; 16] = [
+        0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a,
+        0x48,
+    ];
+    const PREV: [u8; 16] = [
+        0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d,
+        0x16,
+    ];
+
+    /// A CR3-shaped file: THMB 160x120 in moov, PRVW 800x560 in the
+    /// preview uuid, a 1000x700 JPEG as trak 1's first sample at the start
+    /// of an `mdat` padded with `pad` bytes of "sensor data".
+    fn cr3(mdat_first: bool, pad: usize) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", b"crx \0\0\0\x01crx isom");
+        let full = jpeg(1000, 700, 30);
+        let mut mdat_body = full.clone();
+        mdat_body.extend(std::iter::repeat_n(0xA5u8, pad));
+        let mdat = bx(b"mdat", &mdat_body);
+        let moov = |sample_at: u64| {
+            let mut thmb = vec![0u8; 16];
+            thmb.extend_from_slice(&jpeg(160, 120, 60));
+            let mut canon = CANON.to_vec();
+            canon.extend_from_slice(&bx(b"THMB", &thmb));
+            let mut stsz = vec![0u8; 4];
+            stsz.extend_from_slice(&0u32.to_be_bytes());
+            stsz.extend_from_slice(&1u32.to_be_bytes());
+            stsz.extend_from_slice(&(full.len() as u32).to_be_bytes());
+            let mut co64 = vec![0u8; 4];
+            co64.extend_from_slice(&1u32.to_be_bytes());
+            co64.extend_from_slice(&sample_at.to_be_bytes());
+            let mut stbl = bx(b"stsz", &stsz);
+            stbl.extend_from_slice(&bx(b"co64", &co64));
+            let trak = bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stbl))));
+            let mut body = bx(b"uuid", &canon);
+            body.extend_from_slice(&trak);
+            bx(b"moov", &body)
+        };
+        let mut prvw = vec![0u8; 24];
+        prvw.extend_from_slice(&jpeg(800, 560, 90));
+        let mut pu = PREV.to_vec();
+        pu.extend_from_slice(&[0u8; 8]);
+        pu.extend_from_slice(&bx(b"PRVW", &prvw));
+        let prev = bx(b"uuid", &pu);
+        let mut f = ftyp.clone();
+        if mdat_first {
+            let at = (ftyp.len() + 8) as u64;
+            f.extend_from_slice(&mdat);
+            f.extend_from_slice(&moov(at));
+        } else {
+            let m = moov(0);
+            let at = (ftyp.len() + m.len() + prev.len() + 8) as u64;
+            f.extend_from_slice(&moov(at));
+            f.extend_from_slice(&prev);
+            f.extend_from_slice(&mdat);
+            return f;
+        }
+        f.extend_from_slice(&prev);
+        f
+    }
+
+    /// A thumbnail job on a CR3 reads box headers and the PRVW preview,
+    /// never the sensor data, wherever `mdat` sits.
+    #[test]
+    fn cr3_thumb_reads_headers_and_preview_only() {
+        for mdat_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("IMG_0001.CR3");
+            std::fs::write(&path, cr3(mdat_first, 8 << 20)).unwrap();
+            let src = Source::open_for(&path, 640).unwrap();
+            assert!(src.is_ranged(), "mdat_first={mdat_first}");
+            assert!(
+                src.bytes_read() < 300_000,
+                "read {} bytes (mdat_first={mdat_first})",
+                src.bytes_read()
+            );
+            let c = src.best_for(640).unwrap();
+            assert_eq!((c.width, c.height), (800, 560));
+            assert_eq!(src.largest().map(|c| (c.width, c.height)), Some((1000, 700)));
+            let dims: Vec<_> = src
+                .index
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|c| (c.width, c.height))
+                .collect();
+            assert_eq!(dims, vec![(1000, 700), (800, 560), (160, 120)]);
+            // A grid-cell-size request takes the THMB.
+            let tiny = Source::open_for(&path, 100).unwrap();
+            assert_eq!(tiny.decode_for(100).unwrap().long_side(), 160);
+            let rgb = src.decode_for(640).unwrap();
+            assert_eq!(rgb.long_side(), 800);
+            // A loupe-size request reads the full-size sample by its stsz size.
+            let big = Source::open_for(&path, 1000).unwrap();
+            assert!(big.is_ranged());
+            assert_eq!(big.decode_for(1000).unwrap().long_side(), 1000);
+            assert!(big.bytes_read() < 400_000);
+        }
+    }
+
+    /// A CR3 cut inside the preview it needs is an IO error, not a crash.
+    #[test]
+    fn a_truncated_cr3_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.CR3");
+        let data = cr3(false, 1 << 20);
+        let full_len = jpeg(1000, 700, 30).len();
+        // Keep the headers and half of the full-size JPEG at mdat's start.
+        let cut = data.len() - (1 << 20) - full_len / 2;
+        std::fs::write(&path, &data[..cut]).unwrap();
+        let got = Source::open_for(&path, 1000);
+        assert!(
+            matches!(got, Err(SourceError::Io { .. })),
+            "{:?}",
+            got.err().map(|e| e.to_string())
+        );
+        // The thumbnail preview before the cut still opens.
+        assert!(Source::open_for(&path, 640).unwrap().decode_for(640).is_ok());
+    }
+
+    /// Every truncation point of a CR3 (header boxes included) gives a
+    /// result or an error, never a panic.
+    #[test]
+    fn cr3_cut_anywhere_never_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.CR3");
+        let data = cr3(true, 4096);
+        for cut in (0..data.len()).step_by(37) {
+            std::fs::write(&path, &data[..cut]).unwrap();
+            for side in [100, 640, 4000] {
+                if let Ok(src) = Source::open_for(&path, side) {
+                    let _ = src.decode_for(side);
+                }
+            }
+        }
+    }
+
+    /// Validation against real files: `APATURE_CR3_DIR=... cargo test -p
+    /// apature-preview real_cr3 -- --ignored --nocapture`. Read-only.
+    #[test]
+    #[ignore]
+    fn real_cr3_ranged_matches_full_scan() {
+        let dir = std::env::var("APATURE_CR3_DIR").expect("APATURE_CR3_DIR");
+        let max: usize = std::env::var("APATURE_CR3_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(150);
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("cr3"))
+                    && !p.file_name().unwrap().to_string_lossy().starts_with("._")
+            })
+            .collect();
+        files.sort();
+        let step = (files.len() / max).max(1);
+        let (mut n, mut same, mut fallback, mut ranged_bytes, mut full_bytes) = (0, 0, 0, 0u64, 0u64);
+        for p in files.iter().step_by(step).take(max) {
+            n += 1;
+            let full = Source::open(p).unwrap();
+            let r = Source::open_for(p, 640).unwrap();
+            full_bytes += full.bytes_read();
+            ranged_bytes += r.bytes_read();
+            if !r.is_ranged() {
+                fallback += 1;
+                continue;
+            }
+            let (a, b) = (full.best_for(640).unwrap(), r.best_for(640).unwrap());
+            let la = full.largest().map(|c| (c.width, c.height));
+            let lb = r.largest().map(|c| (c.width, c.height));
+            if full.bytes(a) == r.bytes(b) && (a.width, a.height) == (b.width, b.height) && la == lb {
+                same += 1;
+            } else {
+                eprintln!("DIFF {}: full {:?}/{:?} ranged {:?}/{:?}", p.display(), a, la, b, lb);
+            }
+        }
+        eprintln!(
+            "real CR3: {n} files, {same} identical, {fallback} fell back; read {} MB ranged vs {} MB full",
+            ranged_bytes >> 20,
+            full_bytes >> 20
+        );
+        assert_eq!(same + fallback, n);
+        // The small THMB is indexed too (same pick as the full scan at 160).
+        let p = &files[0];
+        let (full, r) = (Source::open(p).unwrap(), Source::open_for(p, 160).unwrap());
+        let (a, b) = (full.best_for(160).unwrap(), r.best_for(160).unwrap());
+        assert_eq!(full.bytes(a), r.bytes(b), "THMB pick differs");
+    }
 
     #[test]
     fn png_without_embedded_jpeg_decodes_and_previews() {

@@ -4301,6 +4301,7 @@ impl App {
                 size: it.primary.size,
                 modified: it.primary.modified,
                 long_side: THUMB_PX,
+                orientation: self.scan_orientation(idx),
                 generation: self.generation,
             },
             prio,
@@ -4326,10 +4327,20 @@ impl App {
                 size: it.primary.size,
                 modified: it.primary.modified,
                 long_side,
+                orientation: self.scan_orientation(idx),
                 generation: self.generation,
             },
             prio,
         );
+    }
+
+    /// The file's orientation as the folder scan read it, when it did.
+    fn scan_orientation(&self, idx: usize) -> Option<u32> {
+        match self.exif.get(idx)? {
+            ExifState::Read(e) => Some(e.orientation),
+            ExifState::Absent => Some(1),
+            _ => None,
+        }
     }
 
     /// Neighbour in view order, for preview prefetch.

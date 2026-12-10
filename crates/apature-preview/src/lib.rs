@@ -11,6 +11,7 @@ pub mod cache;
 pub mod decode;
 pub mod embedded;
 pub mod jpeg_info;
+mod ranged;
 pub mod source;
 
 pub use cache::ThumbCache;
