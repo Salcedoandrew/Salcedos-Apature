@@ -5,9 +5,12 @@ All notable, user-visible changes. Versions follow semantic versioning;
 
 ## [Unreleased]
 
+## [0.2.6] — 2026-12-10
+
 ### Fixed
 - Moving through photos one by one is much faster. A full-screen preview used to spend about a quarter of a second being shrunk on the CPU to almost the same size; it is now handed to the screen as decoded, so the photos preloaded ahead of you are ready in time. Holding the arrow key at four photos a second, every photo now shows its full preview right away (before, only about a third did, and some took half a second).
 - Jumping to a photo that is not preloaded shows the camera's screen-size preview within a few hundredths of a second instead of the blurry thumbnail, and the full preview replaces it shortly after.
+- Measured on real Lead-folder CR3s with a headless copy of the arrow-key preview requests: holding the arrow key at 4 photos a second, all 59 steps showed the full preview with no wait (before: 21 of 59, the slowest 485 ms).
 
 ## [0.2.5] — 2026-12-10
 

@@ -228,7 +228,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "apature"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "ab_glyph",
  "apature-core",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "apature-cli"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "apature-core",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "apature-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "directories",
  "log",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "apature-deliver"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "log",
  "serde",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "apature-export"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "apature-core",
  "apature-metadata",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "apature-ingest"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "apature-core",
  "apature-metadata",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "apature-metadata"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "apature-core",
  "regex",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "apature-preview"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "apature-core",
  "image",
