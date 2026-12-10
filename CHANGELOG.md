@@ -5,10 +5,13 @@ All notable, user-visible changes. Versions follow semantic versioning;
 
 ## [Unreleased]
 
+## [0.2.5] — 2026-12-10
+
 ### Fixed
 - Thumbnails and previews for Canon CR3 and Fujifilm RAF files now appear much sooner. Apature reads only the file's small header and the one embedded preview it needs, instead of loading the whole RAW (about 20 MB per CR3) for every thumbnail. A file cut short mid-copy still shows an error instead of crashing.
 - Reopening a folder you have already viewed shows thumbnails straight from the cache without touching the original files.
 - The photos on screen load first: background warm-up of the rest of the folder waits until the visible thumbnails are done, and no more than four photos are read from the drive at once.
+- Measured on a real 3,887-photo CR3 folder on an external SSD: all thumbnails ready in 22.6 s (was 89.0 s), reopening the folder finishes its work in 9.4 s (was 81.6 s), and a 1,292-photo folder takes 8.0 s (was 49.7 s). The time before the contact sheet first appears is unchanged.
 
 ## [0.2.4] — 2026-12-09
 
