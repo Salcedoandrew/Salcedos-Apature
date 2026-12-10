@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use apature_core::tiff::{tag, Tiff};
@@ -303,13 +305,252 @@ pub enum ExifError {
     NotFound,
 }
 
+/// How far into a file the fast path reads before falling back to a
+/// whole-file read. EXIF lives in the header of every format handled
+/// here (JPEG APP1, the RAF embedded JPEG, TIFF IFDs, CR3 boxes), so
+/// a bounded prefix plus a completeness check covers real files; the
+/// fallback keeps odd layouts byte-for-byte identical to a full read.
+const PREFIX_BYTES: usize = 1 << 20;
+
+/// Outcome of the bounded read in [`read`].
+enum FastRead {
+    Found(Box<ExifSummary>),
+    /// The header was walked cleanly and carries no EXIF.
+    Absent,
+    /// The fast path cannot prove its answer; read the whole file.
+    Fallback,
+}
+
 /// Read the summary from a file (RAW/TIFF or JPEG).
 pub fn read(path: &Path) -> Result<ExifSummary, ExifError> {
-    // An owned read, not a memory map: a file truncated or a volume
-    // dropped mid-read must surface as an IO error, not a SIGBUS that
-    // kills the app (audit P1-8).
-    let data = std::fs::read(path)?;
-    from_bytes(&data).ok_or(ExifError::NotFound)
+    // Folder open reads EXIF for every photo before the first frame;
+    // loading each 25 MB RAW whole made a 994-pair folder pull ~40 GB
+    // off the drive. Read only the header bytes the parsers actually
+    // touch, and fall back to the whole-file read whenever the bounded
+    // read cannot prove the same answer.
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    match read_fast(&mut f, file_len)? {
+        FastRead::Found(s) => Ok(*s),
+        FastRead::Absent => Err(ExifError::NotFound),
+        FastRead::Fallback => {
+            // An owned read, not a memory map: a file truncated or a
+            // volume dropped mid-read must surface as an IO error, not
+            // a SIGBUS that kills the app (audit P1-8).
+            let data = std::fs::read(path)?;
+            from_bytes(&data).ok_or(ExifError::NotFound)
+        }
+    }
+}
+
+fn read_fast(f: &mut File, file_len: u64) -> Result<FastRead, ExifError> {
+    // A 128-byte probe identifies the container; each format then
+    // reads only the header structures its parser touches.
+    let probe_len = (file_len as usize).min(128);
+    let mut probe = vec![0u8; probe_len];
+    f.read_exact(&mut probe)?;
+    if probe.starts_with(b"FUJIFILMCCD-RAW ") {
+        return raf_fast(f, &probe, file_len);
+    }
+    if probe.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_fast(f, file_len);
+    }
+    if probe.get(4..8) == Some(b"ftyp") && probe.get(8..12) == Some(b"crx ") {
+        // `from_cr3` only searches the first megabyte itself; a hit
+        // there is the full answer, a miss may be a box past the prefix.
+        let prefix = read_prefix(f, file_len, PREFIX_BYTES)?;
+        return Ok(match from_cr3(&prefix) {
+            Some(s) => FastRead::Found(Box::new(s)),
+            None => FastRead::Fallback,
+        });
+    }
+    // TIFF-based RAW: most headers fit in 256 KB; widen once before
+    // giving up to the whole-file read.
+    for cap in [64 << 10, 256 << 10, PREFIX_BYTES] {
+        let prefix = read_prefix(f, file_len, cap)?;
+        if let Some(s) = from_tiff(&prefix) {
+            if tiff_complete(&prefix, file_len) {
+                return Ok(FastRead::Found(Box::new(s)));
+            }
+        }
+        if file_len <= cap as u64 {
+            break;
+        }
+    }
+    Ok(FastRead::Fallback)
+}
+
+fn read_prefix(f: &mut File, file_len: u64, cap: usize) -> Result<Vec<u8>, ExifError> {
+    let want = (file_len as usize).min(cap);
+    let mut buf = vec![0u8; want];
+    f.seek(SeekFrom::Start(0))?;
+    f.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// RAF: the EXIF sits in the embedded JPEG named by the header. Read
+/// that slice's head (its APP1 is at its start), not the whole RAW.
+fn raf_fast(f: &mut File, prefix: &[u8], file_len: u64) -> Result<FastRead, ExifError> {
+    let be = |at: usize| -> Option<u64> {
+        Some(u32::from_be_bytes(prefix.get(at..at + 4)?.try_into().ok()?) as u64)
+    };
+    let (Some(off), Some(len)) = (be(84), be(88)) else {
+        return Ok(FastRead::Fallback);
+    };
+    // A slice reaching past EOF is a truncated file; the whole-file
+    // read reproduces the old answer for it.
+    if off.checked_add(len).is_none_or(|end| end > file_len) {
+        return Ok(FastRead::Fallback);
+    }
+    // The embedded JPEG's EXIF APP1 sits at its start; widen the head
+    // only while the answer is still missing.
+    let mut jpeg: Vec<u8> = Vec::new();
+    for cap in [64 << 10, 256 << 10, PREFIX_BYTES, len as usize] {
+        let want = (len as usize).min(cap);
+        if want <= jpeg.len() {
+            continue;
+        }
+        let mut chunk = vec![0u8; want - jpeg.len()];
+        f.seek(SeekFrom::Start(off + jpeg.len() as u64))?;
+        f.read_exact(&mut chunk)?;
+        jpeg.extend_from_slice(&chunk);
+        if !jpeg.starts_with(&[0xFF, 0xD8]) {
+            return Ok(FastRead::Fallback);
+        }
+        if let Some(s) = exif_segment_in_jpeg(&jpeg).and_then(from_tiff) {
+            return Ok(FastRead::Found(Box::new(s)));
+        }
+        if want == len as usize {
+            break;
+        }
+    }
+    Ok(FastRead::Fallback)
+}
+
+/// JPEG: walk the header segments, reading only APP1 payloads and
+/// seeking past everything else. Mirrors `exif_segment_in_jpeg`:
+/// the scan stops at SOS or one megabyte in, whichever comes first.
+fn jpeg_fast(f: &mut File, file_len: u64) -> Result<FastRead, ExifError> {
+    let limit = file_len.min(PREFIX_BYTES as u64);
+    f.seek(SeekFrom::Start(2))?;
+    let mut pos = 2u64;
+    loop {
+        if pos + 4 > limit {
+            return Ok(FastRead::Absent);
+        }
+        let mut head = [0u8; 4];
+        match f.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(FastRead::Absent),
+            Err(e) => return Err(e.into()),
+        }
+        if head[0] != 0xFF {
+            return Ok(FastRead::Absent);
+        }
+        let marker = head[1];
+        if marker == 0xFF {
+            // Padding byte before the real marker: step one byte.
+            pos += 1;
+            f.seek(SeekFrom::Start(pos))?;
+            continue;
+        }
+        if matches!(marker, 0xD8 | 0x01 | 0xD0..=0xD7) {
+            pos += 2;
+            f.seek(SeekFrom::Start(pos))?;
+            continue;
+        }
+        let len = u16::from_be_bytes([head[2], head[3]]) as u64;
+        if len < 2 {
+            return Ok(FastRead::Absent);
+        }
+        let payload = len - 2;
+        if marker == 0xDA {
+            return Ok(FastRead::Absent);
+        }
+        if marker == 0xE1 {
+            let mut seg = vec![0u8; payload as usize];
+            match f.read_exact(&mut seg) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(FastRead::Absent),
+                Err(e) => return Err(e.into()),
+            }
+            if seg.starts_with(b"Exif\0\0") {
+                return Ok(match from_tiff(&seg[6..]) {
+                    Some(s) => FastRead::Found(Box::new(s)),
+                    None => FastRead::Absent,
+                });
+            }
+        } else {
+            f.seek(SeekFrom::Current(payload as i64))?;
+        }
+        pos += 2 + len;
+    }
+}
+
+/// True when every IFD `from_tiff` reads (IFD0, the Exif IFD, and a
+/// Canon maker-note IFD) and every out-of-line entry value lies inside
+/// `data`, so parsing the prefix cannot silently drop a field the
+/// whole-file parse would have found.
+fn tiff_complete(data: &[u8], file_len: u64) -> bool {
+    if file_len <= data.len() as u64 {
+        return true;
+    }
+    let Ok((t, first)) = Tiff::parse(data) else {
+        return false;
+    };
+    if !ifd_complete(&t, first, data.len()) {
+        return false;
+    }
+    let Ok(ifd0) = t.read_ifd(first) else {
+        return false;
+    };
+    let Some(exif_off) = ifd0.get(tag::EXIF_IFD).and_then(|e| t.uint(e, 0)) else {
+        return true;
+    };
+    if !ifd_complete(&t, exif_off as u32, data.len()) {
+        return false;
+    }
+    // The Canon maker-note IFD is the last structure `from_tiff` reads.
+    let is_canon = ifd0
+        .get(tag::MAKE)
+        .and_then(|e| t.ascii(e))
+        .is_some_and(|m| m.to_lowercase().starts_with("canon"));
+    if is_canon {
+        if let Ok(exif) = t.read_ifd(exif_off as u32) {
+            if let Some(e) = exif.get(tag::MAKER_NOTE) {
+                if let Ok(off) = t.u32(e.pos) {
+                    return ifd_complete(&t, off, data.len());
+                }
+            }
+        }
+    }
+    true
+}
+
+fn ifd_complete(t: &Tiff, off: u32, data_len: usize) -> bool {
+    let Ok(declared) = t.u16(off as usize) else {
+        return false;
+    };
+    let declared = (declared as usize).min(4096);
+    if off as usize + 2 + declared * 12 + 4 > data_len {
+        return false;
+    }
+    let Ok(ifd) = t.read_ifd(off) else {
+        return false;
+    };
+    if ifd.entries.len() != declared {
+        return false;
+    }
+    ifd.entries.iter().all(|e| {
+        let bytes = e.count as usize * Tiff::type_size(e.typ);
+        if bytes <= 4 {
+            return true;
+        }
+        match t.u32(e.pos) {
+            Ok(voff) => voff as usize + bytes <= data_len,
+            Err(_) => false,
+        }
+    })
 }
 
 /// Read the summary from in-memory bytes. Returns `None` if no TIFF header
@@ -629,6 +870,72 @@ mod tests {
         f.set_len(16).unwrap();
         drop(f);
         let _ = read(&path);
+    }
+
+    /// Folder open must not load whole RAWs: EXIF is read from header
+    /// bytes only, widening the prefix (then falling back to a full
+    /// read) when an IFD sits further into the file.
+    #[test]
+    fn header_only_reads_find_far_exif_ifds() {
+        let dir = tempfile::tempdir().unwrap();
+        for far in [100_000usize, 2_000_000] {
+            // Exif IFD at `far`: one DateTimeOriginal entry, string after it.
+            let mut exif_ifd = Vec::new();
+            exif_ifd.extend(1u16.to_le_bytes());
+            exif_ifd.extend(tag::DATE_TIME_ORIGINAL.to_le_bytes());
+            exif_ifd.extend(2u16.to_le_bytes());
+            exif_ifd.extend(20u32.to_le_bytes());
+            exif_ifd.extend(((far + 18) as u32).to_le_bytes());
+            exif_ifd.extend(0u32.to_le_bytes());
+            exif_ifd.extend(b"2026:11:24 10:00:00\0");
+            let tiff = build_le(
+                &[(tag::EXIF_IFD, 4, 1, (far as u32).to_le_bytes())],
+                &exif_ifd,
+                far,
+            );
+            let path = dir.path().join(format!("far{far}.tif"));
+            std::fs::write(&path, &tiff).unwrap();
+            assert_eq!(
+                read(&path).unwrap().date_time_original.as_deref(),
+                Some("2026:11:24 10:00:00"),
+                "Exif IFD at {far} must be found"
+            );
+        }
+    }
+
+    #[test]
+    fn header_only_reads_handle_raf_and_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        // JPEG: APP0, a 60 KB APP2 to seek past, EXIF APP1, then scan junk.
+        let tiff = tiff_ascii(tag::MODEL, "X-T30 II");
+        let mut jpeg = vec![0xFF, 0xD8];
+        let seg = |jpeg: &mut Vec<u8>, marker: u8, payload: &[u8]| {
+            jpeg.extend([0xFF, marker]);
+            jpeg.extend(((payload.len() + 2) as u16).to_be_bytes());
+            jpeg.extend(payload);
+        };
+        seg(&mut jpeg, 0xE0, b"JFIF\0");
+        seg(&mut jpeg, 0xE2, &vec![7u8; 60_000]);
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend(&tiff);
+        seg(&mut jpeg, 0xE1, &app1);
+        jpeg.extend([0xFF, 0xDA]);
+        jpeg.resize(2_000_000, 0xAB);
+        let jpg = dir.path().join("a.jpg");
+        std::fs::write(&jpg, &jpeg).unwrap();
+        assert_eq!(read(&jpg).unwrap().model.as_deref(), Some("X-T30 II"));
+
+        // RAF: header points at the same JPEG; RAW junk after it.
+        let mut raf = b"FUJIFILMCCD-RAW ".to_vec();
+        raf.resize(84, 0);
+        raf.extend(512u32.to_be_bytes());
+        raf.extend((jpeg.len() as u32).to_be_bytes());
+        raf.resize(512, 0);
+        raf.extend(&jpeg);
+        raf.resize(3_000_000, 0xCD);
+        let raf_path = dir.path().join("a.RAF");
+        std::fs::write(&raf_path, &raf).unwrap();
+        assert_eq!(read(&raf_path).unwrap().model.as_deref(), Some("X-T30 II"));
     }
 
     /// A little-endian TIFF with one ASCII entry in its first IFD.
