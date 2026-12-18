@@ -5,6 +5,8 @@ All notable, user-visible changes. Versions follow semantic versioning;
 
 ## [Unreleased]
 
+## [0.2.7] — 2026-12-18
+
 ### Fixed
 - Retrying an ingest that partly failed no longer collides with the good copies already at the destination. Files that match the card exactly are reused and verified, only the missing files and destinations are copied, and a different file with the same name is never touched.
 - "Only new photos" no longer skips a photo just because its first and last pieces match an earlier import. A photo is skipped only when its full contents match a previously verified copy. Photos imported by older versions may be offered once more, then they are recorded properly.
