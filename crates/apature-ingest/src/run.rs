@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::copy::{copy_verified, CopyReport, SyncQuality};
+use crate::copy::{copy_verified, sha256_file, CopyReport, SyncQuality};
 use crate::ledger::Ledger;
 use crate::plan::Plan;
 
@@ -142,23 +142,58 @@ pub fn run(
                     destination: e.primary.clone(),
                 });
                 if let Some(sec) = &e.secondary {
-                    match copy_verified(&e.primary, sec) {
-                        Ok(r2) => {
-                            report.bytes_copied += r2.bytes;
-                            note_sync(&mut outcome, &mut report, &r2, sec);
-                            outcome.verified.push(sec.clone());
-                            on_event(Event::Verified {
-                                index,
-                                destination: sec.clone(),
-                            });
-                        }
-                        Err(err) => {
-                            outcome.failed.push((sec.clone(), err.to_string()));
-                            on_event(Event::Failed {
-                                index,
-                                destination: sec.clone(),
-                                error: err.to_string(),
-                            });
+                    // The backup must hold the bytes verified against the
+                    // source, not whatever the primary holds now: re-hash
+                    // the primary and require the digest from the first
+                    // copy before publishing anything at the secondary.
+                    let primary_still_verified = sha256_file(&e.primary)
+                        .map(|h| h == r.sha256)
+                        .unwrap_or(false);
+                    if !primary_still_verified {
+                        let err = format!(
+                            "primary copy {} changed after verification; backup not made",
+                            e.primary.display()
+                        );
+                        outcome.failed.push((sec.clone(), err.clone()));
+                        on_event(Event::Failed {
+                            index,
+                            destination: sec.clone(),
+                            error: err,
+                        });
+                    } else {
+                        match copy_verified(&e.primary, sec) {
+                            Ok(r2) if r2.sha256 != r.sha256 => {
+                                // Changed during the backup copy itself: the
+                                // secondary does not hold the verified bytes,
+                                // so this is a failure, never a success.
+                                let err = format!(
+                                    "backup {} does not match the verified primary digest",
+                                    sec.display()
+                                );
+                                outcome.failed.push((sec.clone(), err.clone()));
+                                on_event(Event::Failed {
+                                    index,
+                                    destination: sec.clone(),
+                                    error: err,
+                                });
+                            }
+                            Ok(r2) => {
+                                report.bytes_copied += r2.bytes;
+                                note_sync(&mut outcome, &mut report, &r2, sec);
+                                outcome.verified.push(sec.clone());
+                                on_event(Event::Verified {
+                                    index,
+                                    destination: sec.clone(),
+                                });
+                            }
+                            Err(err) => {
+                                outcome.failed.push((sec.clone(), err.to_string()));
+                                on_event(Event::Failed {
+                                    index,
+                                    destination: sec.clone(),
+                                    error: err.to_string(),
+                                });
+                            }
                         }
                     }
                 }
@@ -249,6 +284,44 @@ mod tests {
         let again = build_plan(&opts, &ledger2).unwrap();
         assert!(again.entries.is_empty());
         assert_eq!(again.skipped.len(), 3);
+    }
+
+    #[test]
+    fn a_primary_changed_before_backup_blocks_backup_and_ledger() {
+        // Brief item 3: source->primary verifies, then the primary changes
+        // before primary->backup. The backup must not succeed with the
+        // changed bytes, and the photo must not enter the ledger.
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("CARD");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("A.JPG"), b"original photo").unwrap();
+        let opts = Options {
+            source: src.clone(),
+            primary: t.path().join("P"),
+            secondary: Some(t.path().join("S")),
+            folder_template: String::new(),
+            only_new: true,
+            ..Default::default()
+        };
+        let mut ledger = Ledger::in_memory();
+        let plan = build_plan(&opts, &ledger).unwrap();
+        let primary = plan.entries[0].primary.clone();
+        let secondary = plan.entries[0].secondary.clone().unwrap();
+        let report = run(&plan, &mut ledger, &AtomicBool::new(false), |e| {
+            if matches!(&e, Event::Verified { destination, .. } if *destination == primary) {
+                fs::write(&primary, b"tampered photo").unwrap();
+            }
+        });
+        assert_eq!(report.files_failed(), 1, "{report:?}");
+        assert!(!report.all_verified(&plan));
+        assert!(
+            ledger.is_empty(),
+            "no ledger completion on a changed primary"
+        );
+        assert!(
+            !secondary.exists(),
+            "the changed bytes must not be published as the backup"
+        );
     }
 
     #[test]
