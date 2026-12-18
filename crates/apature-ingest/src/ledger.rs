@@ -1,9 +1,16 @@
-//! "Only new photos": a small JSON set of fingerprints of files that were
-//! ingested and verified. The fingerprint is size + a hash of the file name,
-//! its first 64 KiB and its last 64 KiB, which is enough to recognise a card's
-//! file again and cheap enough to compute for a thousand files on a card
-//! reader. It is never used for verification; that is the full SHA-256 in
-//! `copy`.
+//! "Only new photos": a small JSON set of records of files that were
+//! ingested and verified. Each record is a quick fingerprint — size + a
+//! hash of the file name, its first 64 KiB and its last 64 KiB, cheap
+//! enough to compute for a thousand files on a card reader — plus the
+//! full SHA-256 verified during the copy. The fingerprint is only a
+//! candidate lookup: a file is skipped as already ingested only when its
+//! full digest matches a recorded one, because two different files can
+//! share sampled ends and differ in the middle. Records written before
+//! full digests were stored carry no digest and never skip a file on
+//! their own; the file is offered again and recorded properly after
+//! that copy. History is global, not per destination: changing the
+//! destination folder does not reset it, so "only new" can skip a file
+//! that was ingested to a different destination earlier.
 //!
 //! The stored format is versioned. Version 1 was a bare JSON array of
 //! `"<size>-<12 hex>"` keys; version 2 tags each key with `v2-` and keeps the
@@ -88,12 +95,33 @@ impl Ledger {
         Ledger::default()
     }
 
+    /// Whether this exact record string is stored. A bare fingerprint
+    /// here is legacy, sample-only history — presence alone must never
+    /// skip a file; see [`Ledger::digests_for`].
     pub fn contains(&self, fingerprint: &str) -> bool {
         self.seen.contains(fingerprint)
     }
 
     pub fn insert(&mut self, fingerprint: String) {
         self.seen.insert(fingerprint);
+    }
+
+    /// Record a verified ingest: the quick fingerprint for candidate
+    /// lookup, bound to the full SHA-256 the copy verified.
+    pub fn record(&mut self, fingerprint: &str, sha256: &str) {
+        self.seen.insert(format!("{fingerprint}+{sha256}"));
+    }
+
+    /// Every full digest recorded under this fingerprint. More than one
+    /// is possible when different files share sampled ends. Empty for
+    /// legacy sample-only history, which therefore cannot skip.
+    pub fn digests_for(&self, fingerprint: &str) -> Vec<&str> {
+        let prefix = format!("{fingerprint}+");
+        self.seen
+            .range(prefix.clone()..)
+            .take_while(|e| e.starts_with(&prefix))
+            .filter_map(|e| e.strip_prefix(&prefix))
+            .collect()
     }
 
     pub fn len(&self) -> usize {

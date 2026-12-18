@@ -108,6 +108,9 @@ pub fn run(
         ..Default::default()
     };
     let mut verified_per_item: BTreeMap<usize, usize> = BTreeMap::new();
+    // Full verified digest per entry, recorded in the ledger only when
+    // the whole photo completes (brief item 2).
+    let mut entry_digests: Vec<Option<String>> = vec![None; plan.entries.len()];
     for (index, e) in plan.entries.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
@@ -263,6 +266,7 @@ pub fn run(
         }
         if outcome.fully_verified(wanted) {
             *verified_per_item.entry(e.item).or_default() += 1;
+            entry_digests[index] = primary_digest;
         }
         report.outcomes.push(outcome);
     }
@@ -273,10 +277,10 @@ pub fn run(
     for e in &plan.entries {
         *planned_per_item.entry(e.item).or_default() += 1;
     }
-    for e in &plan.entries {
+    for (index, e) in plan.entries.iter().enumerate() {
         if verified_per_item.get(&e.item) == planned_per_item.get(&e.item) {
-            if let Some(fp) = &e.fingerprint {
-                ledger.insert(fp.clone());
+            if let (Some(fp), Some(digest)) = (&e.fingerprint, &entry_digests[index]) {
+                ledger.record(fp, digest);
             }
         }
     }
@@ -589,6 +593,109 @@ mod tests {
             fs::read(dest.join("DSC_0001.JPG")).unwrap(),
             b"someone else"
         );
+    }
+
+    #[test]
+    fn same_sampled_ends_but_different_middle_is_not_a_duplicate() {
+        // Brief item 2: the fast fingerprint samples the first and last
+        // 64 KiB. A file differing only in the unsampled middle shares
+        // that fingerprint and must not be skipped as already ingested;
+        // a true duplicate still is.
+        let t = tempfile::tempdir().unwrap();
+        let mut bytes = vec![7u8; 200 * 1024];
+        let src1 = t.path().join("CARD1");
+        fs::create_dir_all(&src1).unwrap();
+        fs::write(src1.join("DSC_0001.JPG"), &bytes).unwrap();
+        let opts1 = Options {
+            source: src1.clone(),
+            primary: t.path().join("P1"),
+            folder_template: String::new(),
+            only_new: true,
+            ..Default::default()
+        };
+        let mut ledger = Ledger::in_memory();
+        let plan = build_plan(&opts1, &ledger).unwrap();
+        let report = run(&plan, &mut ledger, &AtomicBool::new(false), |_| {});
+        assert!(report.all_verified(&plan), "{report:?}");
+
+        // Same name, length and sampled ends; different middle.
+        bytes[100_000] = 9;
+        let src2 = t.path().join("CARD2");
+        fs::create_dir_all(&src2).unwrap();
+        fs::write(src2.join("DSC_0001.JPG"), &bytes).unwrap();
+        assert_eq!(
+            crate::ledger::fingerprint(&src1.join("DSC_0001.JPG")).unwrap(),
+            crate::ledger::fingerprint(&src2.join("DSC_0001.JPG")).unwrap(),
+            "the sampled fingerprint really does collide"
+        );
+        let opts2 = Options {
+            source: src2.clone(),
+            primary: t.path().join("P2"),
+            folder_template: String::new(),
+            only_new: true,
+            ..Default::default()
+        };
+        let plan2 = build_plan(&opts2, &ledger).unwrap();
+        assert_eq!(
+            plan2.entries.len(),
+            1,
+            "different middle bytes must be planned, not skipped: {:?}",
+            plan2.skipped
+        );
+        let report = run(&plan2, &mut ledger, &AtomicBool::new(false), |_| {});
+        assert!(report.all_verified(&plan2), "{report:?}");
+        assert_eq!(fs::read(t.path().join("P2/DSC_0001.JPG")).unwrap(), bytes);
+
+        // A true duplicate of the first file is still skippable, even
+        // though a different file with the same fingerprint was recorded
+        // in between.
+        let src3 = t.path().join("CARD3");
+        fs::create_dir_all(&src3).unwrap();
+        fs::copy(src1.join("DSC_0001.JPG"), src3.join("DSC_0001.JPG")).unwrap();
+        let opts3 = Options {
+            source: src3,
+            primary: t.path().join("P3"),
+            folder_template: String::new(),
+            only_new: true,
+            ..Default::default()
+        };
+        let plan3 = build_plan(&opts3, &ledger).unwrap();
+        assert!(plan3.entries.is_empty(), "true duplicate skipped");
+        assert_eq!(plan3.skipped.len(), 1);
+        assert_eq!(plan3.skipped[0].reason, "already ingested");
+    }
+
+    #[test]
+    fn a_legacy_ledger_entry_without_a_full_digest_never_skips() {
+        // Brief item 2: history written before full digests were stored
+        // is a candidate hint only, never proof. The file is offered
+        // again; after that verified copy it is recorded with its full
+        // digest and only then skipped.
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("CARD");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("DSC_0001.JPG"), b"photo").unwrap();
+        let mut ledger = Ledger::in_memory();
+        ledger.insert(crate::ledger::fingerprint(&src.join("DSC_0001.JPG")).unwrap());
+        let opts = Options {
+            source: src.clone(),
+            primary: t.path().join("P"),
+            folder_template: String::new(),
+            only_new: true,
+            ..Default::default()
+        };
+        let plan = build_plan(&opts, &ledger).unwrap();
+        assert_eq!(
+            plan.entries.len(),
+            1,
+            "legacy sample-only history must not skip: {:?}",
+            plan.skipped
+        );
+        let report = run(&plan, &mut ledger, &AtomicBool::new(false), |_| {});
+        assert!(report.all_verified(&plan), "{report:?}");
+        let again = build_plan(&opts, &ledger).unwrap();
+        assert!(again.entries.is_empty(), "now recorded with full digest");
+        assert_eq!(again.skipped.len(), 1);
     }
 
     #[test]

@@ -660,14 +660,32 @@ fn build_plan_with(
             let fp = fingerprint(&v.path);
             if opts.only_new {
                 match &fp {
-                    Ok(fp) if ledger.contains(fp) => {
-                        plan.skipped.push(Skip {
-                            source: v.path.clone(),
-                            reason: "already ingested".into(),
-                        });
-                        continue;
+                    Ok(fp) => {
+                        // The fingerprint is a candidate lookup only:
+                        // sampled ends can match a different file. Skip
+                        // only when the full digest matches a recorded
+                        // one; legacy records without a digest never skip.
+                        let digests = ledger.digests_for(fp);
+                        if !digests.is_empty() {
+                            match crate::copy::sha256_file(&v.path) {
+                                Ok(h) if digests.contains(&h.as_str()) => {
+                                    plan.skipped.push(Skip {
+                                        source: v.path.clone(),
+                                        reason: "already ingested".into(),
+                                    });
+                                    continue;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    plan.skipped.push(Skip {
+                                        source: v.path.clone(),
+                                        reason: format!("unreadable: {e}"),
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         plan.skipped.push(Skip {
                             source: v.path.clone(),
@@ -1290,7 +1308,10 @@ mod tests {
         ));
         // Ledger skips already-ingested files.
         let mut ledger = Ledger::in_memory();
-        ledger.insert(fingerprint(&src.join("DSC_0002.NEF")).unwrap());
+        ledger.record(
+            &fingerprint(&src.join("DSC_0002.NEF")).unwrap(),
+            &crate::copy::sha256_file(&src.join("DSC_0002.NEF")).unwrap(),
+        );
         let opts3 = Options {
             only_new: true,
             primary: t.path().join("Fresh"),
