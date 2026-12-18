@@ -5,6 +5,9 @@ All notable, user-visible changes. Versions follow semantic versioning;
 
 ## [Unreleased]
 
+### Fixed
+- Release builds no longer hand the signing and notarisation secrets to every step of the job. Only the steps that import the certificate and store the notary credentials see them, checkouts no longer leave a token in the repository config for build scripts to read, and the temporary signing keychain gets a fresh password each run instead of a fixed one.
+
 ## [0.2.7] — 2026-12-18
 
 ### Fixed

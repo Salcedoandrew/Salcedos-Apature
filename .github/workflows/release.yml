@@ -15,15 +15,17 @@ jobs:
   dmg:
     runs-on: macos-latest
     timeout-minutes: 45
+    # Only booleans at job level: the secret values themselves are given
+    # to the two steps that use them, so no other step (and no third-party
+    # action, and no build script cargo runs) ever sees them in its
+    # environment.
     env:
-      P12: ${{ secrets.DEVELOPER_ID_P12 }}
-      P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
-      APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-      TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
-      APP_PASSWORD: ${{ secrets.NOTARY_APP_PASSWORD }}
+      HAS_P12: ${{ secrets.DEVELOPER_ID_P12 != '' }}
+      HAS_NOTARY: ${{ secrets.NOTARY_APPLE_ID != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0 # the build number is the commit count
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -34,22 +36,36 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Import the Developer ID certificate (when provided)
-        if: env.P12 != ''
+        if: env.HAS_P12 == 'true'
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
         run: |
           # The decoded certificate never lands in the checkout: $RUNNER_TEMP
           # is outside the workspace, and the step after this one removes it.
-          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p ci build.keychain
+          umask 077
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          # A fresh keychain password for this run only, never written down:
+          # a fixed one would let anything else on the runner unlock the
+          # signing identity while the job runs.
+          KEYCHAIN_PW="$(openssl rand -hex 24)"
+          security create-keychain -p "$KEYCHAIN_PW" build.keychain
+          security set-keychain-settings -lut 21600 build.keychain
           security default-keychain -s build.keychain
-          security unlock-keychain -p ci build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PW" build.keychain
           security import "$RUNNER_TEMP/cert.p12" -k build.keychain -P "$P12_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" build.keychain
       - name: Remove the decoded certificate
-        if: always() && env.P12 != ''
+        if: always() && env.HAS_P12 == 'true'
         run: rm -f "$RUNNER_TEMP/cert.p12"
       - name: Store notary credentials (when provided)
-        if: env.APPLE_ID != ''
-        run: xcrun notarytool store-credentials apature --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD"
+        if: env.HAS_NOTARY == 'true'
+        env:
+          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          APP_PASSWORD: ${{ secrets.NOTARY_APP_PASSWORD }}
+        # @env: keeps the app password out of the process list.
+        run: xcrun notarytool store-credentials apature --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password @env:APP_PASSWORD
       - name: Tag matches the version and the changelog
         run: bash tools/check-version.sh "${GITHUB_REF_NAME}"
       - name: Build the disk image
