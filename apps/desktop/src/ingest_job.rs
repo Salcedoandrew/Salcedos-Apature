@@ -301,6 +301,8 @@ mod tests {
                 item,
                 fingerprint: None,
                 companion: false,
+                primary_resume: false,
+                secondary_resume: false,
             },
             FileOutcome {
                 source: source.to_path_buf(),

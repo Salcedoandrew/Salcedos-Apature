@@ -132,79 +132,133 @@ pub fn run(
                 }
             };
         let wanted = 1 + e.secondary.is_some() as usize;
-        match copy_verified(&e.source, &e.primary) {
-            Ok(r) => {
-                report.bytes_copied += r.bytes;
-                note_sync(&mut outcome, &mut report, &r, &e.primary);
-                outcome.verified.push(e.primary.clone());
-                on_event(Event::Verified {
-                    index,
-                    destination: e.primary.clone(),
-                });
-                if let Some(sec) = &e.secondary {
-                    // The backup must hold the bytes verified against the
-                    // source, not whatever the primary holds now: re-hash
-                    // the primary and require the digest from the first
-                    // copy before publishing anything at the secondary.
-                    let primary_still_verified = sha256_file(&e.primary)
-                        .map(|h| h == r.sha256)
-                        .unwrap_or(false);
-                    if !primary_still_verified {
-                        let err = format!(
-                            "primary copy {} changed after verification; backup not made",
-                            e.primary.display()
-                        );
-                        outcome.failed.push((sec.clone(), err.clone()));
-                        on_event(Event::Failed {
-                            index,
-                            destination: sec.clone(),
-                            error: err,
-                        });
-                    } else {
-                        match copy_verified(&e.primary, sec) {
-                            Ok(r2) if r2.sha256 != r.sha256 => {
-                                // Changed during the backup copy itself: the
-                                // secondary does not hold the verified bytes,
-                                // so this is a failure, never a success.
-                                let err = format!(
-                                    "backup {} does not match the verified primary digest",
-                                    sec.display()
-                                );
-                                outcome.failed.push((sec.clone(), err.clone()));
-                                on_event(Event::Failed {
-                                    index,
-                                    destination: sec.clone(),
-                                    error: err,
-                                });
-                            }
-                            Ok(r2) => {
-                                report.bytes_copied += r2.bytes;
-                                note_sync(&mut outcome, &mut report, &r2, sec);
-                                outcome.verified.push(sec.clone());
-                                on_event(Event::Verified {
-                                    index,
-                                    destination: sec.clone(),
-                                });
-                            }
-                            Err(err) => {
-                                outcome.failed.push((sec.clone(), err.to_string()));
-                                on_event(Event::Failed {
-                                    index,
-                                    destination: sec.clone(),
-                                    error: err.to_string(),
-                                });
-                            }
+        // Primary: copy it, or reuse the identical copy an interrupted
+        // ingest already made. Reuse is re-verified here, not trusted
+        // from the plan: full SHA-256 of source and destination must
+        // still agree, and a mismatch is left exactly as found.
+        let primary_digest: Option<String> = if e.primary_resume {
+            match (sha256_file(&e.source), sha256_file(&e.primary)) {
+                (Ok(src), Ok(dst)) if src == dst => {
+                    outcome.verified.push(e.primary.clone());
+                    on_event(Event::Verified {
+                        index,
+                        destination: e.primary.clone(),
+                    });
+                    Some(src)
+                }
+                _ => {
+                    let err = format!(
+                        "existing primary {} no longer matches the source; left untouched",
+                        e.primary.display()
+                    );
+                    outcome.failed.push((e.primary.clone(), err.clone()));
+                    on_event(Event::Failed {
+                        index,
+                        destination: e.primary.clone(),
+                        error: err,
+                    });
+                    None
+                }
+            }
+        } else {
+            match copy_verified(&e.source, &e.primary) {
+                Ok(r) => {
+                    report.bytes_copied += r.bytes;
+                    note_sync(&mut outcome, &mut report, &r, &e.primary);
+                    outcome.verified.push(e.primary.clone());
+                    on_event(Event::Verified {
+                        index,
+                        destination: e.primary.clone(),
+                    });
+                    Some(r.sha256)
+                }
+                Err(err) => {
+                    outcome.failed.push((e.primary.clone(), err.to_string()));
+                    on_event(Event::Failed {
+                        index,
+                        destination: e.primary.clone(),
+                        error: err.to_string(),
+                    });
+                    None
+                }
+            }
+        };
+        if let (Some(digest), Some(sec)) = (&primary_digest, &e.secondary) {
+            if e.secondary_resume {
+                // Same verified reuse at the backup destination.
+                if sha256_file(sec).map(|h| &h == digest).unwrap_or(false) {
+                    outcome.verified.push(sec.clone());
+                    on_event(Event::Verified {
+                        index,
+                        destination: sec.clone(),
+                    });
+                } else {
+                    let err = format!(
+                        "existing backup {} no longer matches the source; left untouched",
+                        sec.display()
+                    );
+                    outcome.failed.push((sec.clone(), err.clone()));
+                    on_event(Event::Failed {
+                        index,
+                        destination: sec.clone(),
+                        error: err,
+                    });
+                }
+            } else {
+                // The backup must hold the bytes verified against the
+                // source, not whatever the primary holds now: re-hash
+                // the primary and require the first digest before
+                // publishing anything at the secondary.
+                let primary_still_verified = sha256_file(&e.primary)
+                    .map(|h| &h == digest)
+                    .unwrap_or(false);
+                if !primary_still_verified {
+                    let err = format!(
+                        "primary copy {} changed after verification; backup not made",
+                        e.primary.display()
+                    );
+                    outcome.failed.push((sec.clone(), err.clone()));
+                    on_event(Event::Failed {
+                        index,
+                        destination: sec.clone(),
+                        error: err,
+                    });
+                } else {
+                    match copy_verified(&e.primary, sec) {
+                        Ok(r2) if &r2.sha256 != digest => {
+                            // Changed during the backup copy itself: the
+                            // secondary does not hold the verified bytes,
+                            // so this is a failure, never a success.
+                            let err = format!(
+                                "backup {} does not match the verified primary digest",
+                                sec.display()
+                            );
+                            outcome.failed.push((sec.clone(), err.clone()));
+                            on_event(Event::Failed {
+                                index,
+                                destination: sec.clone(),
+                                error: err,
+                            });
+                        }
+                        Ok(r2) => {
+                            report.bytes_copied += r2.bytes;
+                            note_sync(&mut outcome, &mut report, &r2, sec);
+                            outcome.verified.push(sec.clone());
+                            on_event(Event::Verified {
+                                index,
+                                destination: sec.clone(),
+                            });
+                        }
+                        Err(err) => {
+                            outcome.failed.push((sec.clone(), err.to_string()));
+                            on_event(Event::Failed {
+                                index,
+                                destination: sec.clone(),
+                                error: err.to_string(),
+                            });
                         }
                     }
                 }
-            }
-            Err(err) => {
-                outcome.failed.push((e.primary.clone(), err.to_string()));
-                on_event(Event::Failed {
-                    index,
-                    destination: e.primary.clone(),
-                    error: err.to_string(),
-                });
             }
         }
         if outcome.fully_verified(wanted) {
@@ -399,13 +453,142 @@ mod tests {
         );
         // Next "only new" plan offers the photo and its memo again.
         fs::remove_dir(&memo_dest).unwrap();
-        fs::remove_file(&plan.entries[0].primary).unwrap();
+        // The good photo copy is not deleted: verified resume reuses it.
         let again = build_plan(&opts, &ledger).unwrap();
+        assert!(again.can_run(), "collisions: {:?}", again.collisions);
         assert_eq!(again.entries.len(), 2);
         let report = run(&again, &mut ledger, &AtomicBool::new(false), |_| {});
         assert!(report.all_verified(&again));
         assert_eq!(ledger.len(), 1, "photo recorded once everything verified");
         assert!(build_plan(&opts, &ledger).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn retry_after_failed_memo_resumes_without_deleting_the_photo() {
+        // Brief item 1: the memo fails, the photo copy is good. Fixing only
+        // the memo obstruction and retrying must reuse the verified photo
+        // copy — no manual deletion, no rewrite, no duplicate.
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("CARD");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("DSC_0001.JPG"), b"photo").unwrap();
+        fs::write(src.join("DSC_0001.WAV"), b"memo").unwrap();
+        let opts = Options {
+            source: src.clone(),
+            primary: t.path().join("P"),
+            folder_template: String::new(),
+            only_new: true,
+            ..Default::default()
+        };
+        let mut ledger = Ledger::in_memory();
+        let plan = build_plan(&opts, &ledger).unwrap();
+        let memo_dest = plan.entries[1].primary.clone();
+        fs::create_dir_all(&memo_dest).unwrap();
+        let report = run(&plan, &mut ledger, &AtomicBool::new(false), |_| {});
+        assert_eq!(report.files_failed(), 1);
+        assert!(ledger.is_empty());
+        let photo_dest = plan.entries[0].primary.clone();
+        assert_eq!(fs::read(&photo_dest).unwrap(), b"photo");
+
+        // Fix only the obstruction; the good photo copy stays put.
+        fs::remove_dir(&memo_dest).unwrap();
+        let again = build_plan(&opts, &ledger).unwrap();
+        assert!(again.can_run(), "collisions: {:?}", again.collisions);
+        assert_eq!(again.entries.len(), 2);
+        let report = run(&again, &mut ledger, &AtomicBool::new(false), |_| {});
+        assert!(report.all_verified(&again), "{report:?}");
+        assert_eq!(
+            report.bytes_copied, 4,
+            "only the memo is copied on retry; the photo is reused"
+        );
+        assert_eq!(fs::read(&photo_dest).unwrap(), b"photo");
+        assert_eq!(fs::read(&memo_dest).unwrap(), b"memo");
+        assert_eq!(ledger.len(), 1);
+        // Third run: nothing left to do under "only new", and even a
+        // copy-everything run copies no bytes.
+        assert!(build_plan(&opts, &ledger).unwrap().entries.is_empty());
+        let all = build_plan(
+            &Options {
+                only_new: false,
+                ..opts.clone()
+            },
+            &ledger,
+        )
+        .unwrap();
+        let report = run(&all, &mut ledger, &AtomicBool::new(false), |_| {});
+        assert!(report.all_verified(&all), "{report:?}");
+        assert_eq!(report.bytes_copied, 0, "third run copies nothing");
+    }
+
+    #[test]
+    fn retry_after_unavailable_backup_copies_only_the_backup() {
+        // Brief item 1, second shape: primary succeeds, backup unavailable.
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("CARD");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("DSC_0001.JPG"), b"photo-bytes").unwrap();
+        let bad = t.path().join("S");
+        fs::write(&bad, b"not a dir").unwrap();
+        let opts = Options {
+            source: src.clone(),
+            primary: t.path().join("P"),
+            secondary: Some(bad.clone()),
+            folder_template: String::new(),
+            only_new: true,
+            ..Default::default()
+        };
+        let mut ledger = Ledger::in_memory();
+        let plan = build_plan(&opts, &ledger).unwrap();
+        let report = run(&plan, &mut ledger, &AtomicBool::new(false), |_| {});
+        assert_eq!(report.files_failed(), 1);
+        assert!(ledger.is_empty(), "no completion while the backup failed");
+        assert_eq!(
+            fs::read(t.path().join("P/DSC_0001.JPG")).unwrap(),
+            b"photo-bytes"
+        );
+
+        fs::remove_file(&bad).unwrap();
+        let again = build_plan(&opts, &ledger).unwrap();
+        assert!(again.can_run(), "collisions: {:?}", again.collisions);
+        let report = run(&again, &mut ledger, &AtomicBool::new(false), |_| {});
+        assert!(report.all_verified(&again), "{report:?}");
+        assert_eq!(
+            report.bytes_copied,
+            b"photo-bytes".len() as u64,
+            "only the backup copy is made on retry"
+        );
+        assert_eq!(
+            fs::read(t.path().join("S/DSC_0001.JPG")).unwrap(),
+            b"photo-bytes"
+        );
+        assert_eq!(ledger.len(), 1);
+    }
+
+    #[test]
+    fn an_existing_destination_with_different_bytes_is_never_reused_or_touched() {
+        // Verified resume reuses only identical content. A different file
+        // at the destination is still a collision and stays untouched.
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("CARD");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("DSC_0001.JPG"), b"photo").unwrap();
+        let dest = t.path().join("P");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("DSC_0001.JPG"), b"someone else").unwrap();
+        let opts = Options {
+            source: src,
+            primary: dest.clone(),
+            folder_template: String::new(),
+            only_new: false,
+            ..Default::default()
+        };
+        let plan = build_plan(&opts, &Ledger::in_memory()).unwrap();
+        assert!(!plan.can_run());
+        assert_eq!(plan.collisions.len(), 1);
+        assert_eq!(
+            fs::read(dest.join("DSC_0001.JPG")).unwrap(),
+            b"someone else"
+        );
     }
 
     #[test]

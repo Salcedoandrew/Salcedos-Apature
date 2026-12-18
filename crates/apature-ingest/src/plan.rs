@@ -95,6 +95,13 @@ pub struct Entry {
     pub fingerprint: Option<String>,
     /// A voice memo or sidecar that travels with the photo, not a photo.
     pub companion: bool,
+    /// The primary destination already holds this exact content (full
+    /// SHA-256 equal to the source): a verified resume of an interrupted
+    /// ingest, reused instead of copied again. Only under the `Refuse`
+    /// collision policy; `Suffix` still renames, as the user asked.
+    pub primary_resume: bool,
+    /// Same, for the secondary destination.
+    pub secondary_resume: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -390,13 +397,37 @@ fn place(
         .secondary
         .as_ref()
         .map(|s| s.join(folder_rel).join(name));
-    for dest in std::iter::once(&primary).chain(secondary.iter()) {
-        if dest.exists() {
-            plan.collisions.push(Collision {
-                destination: dest.clone(),
-                reason: "already exists at the destination".into(),
-            });
-        } else if let Some(other) = seen_dest.get(dest) {
+    // Verified resume: under `Refuse`, a destination that already holds
+    // the source's exact bytes (full SHA-256, checked here and again at
+    // run time) is the good copy from an interrupted ingest, not a
+    // collision. Different bytes, a directory, or an unreadable file
+    // stay collisions and are never touched.
+    let mut source_hash: Option<Option<String>> = None;
+    let mut resume = |dest: &Path| -> bool {
+        if opts.on_collision != CollisionPolicy::Refuse {
+            return false;
+        }
+        let Ok(m) = std::fs::metadata(dest) else {
+            return false;
+        };
+        if !m.is_file() || m.len() != size {
+            return false;
+        }
+        let src_hash = source_hash
+            .get_or_insert_with(|| crate::copy::sha256_file(source).ok())
+            .clone();
+        match (src_hash, crate::copy::sha256_file(dest).ok()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    };
+    let mut primary_resume = false;
+    let mut secondary_resume = false;
+    let dests: Vec<(&PathBuf, bool)> = std::iter::once((&primary, false))
+        .chain(secondary.iter().map(|d| (d, true)))
+        .collect();
+    for (dest, is_secondary) in dests {
+        if let Some(other) = seen_dest.get(dest) {
             plan.collisions.push(Collision {
                 destination: dest.clone(),
                 reason: format!(
@@ -405,6 +436,19 @@ fn place(
                     source.display()
                 ),
             });
+        } else if dest.exists() || std::fs::symlink_metadata(dest).is_ok() {
+            if resume(dest) {
+                if is_secondary {
+                    secondary_resume = true;
+                } else {
+                    primary_resume = true;
+                }
+            } else {
+                plan.collisions.push(Collision {
+                    destination: dest.clone(),
+                    reason: "already exists at the destination".into(),
+                });
+            }
         }
         seen_dest.insert(dest.clone(), source.to_path_buf());
     }
@@ -420,6 +464,8 @@ fn place(
         // photo and are never looked up on their own.
         fingerprint,
         companion,
+        primary_resume,
+        secondary_resume,
     });
 }
 
