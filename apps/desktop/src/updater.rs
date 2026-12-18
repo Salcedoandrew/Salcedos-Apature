@@ -24,9 +24,18 @@ pub fn repo() -> &'static str {
         .unwrap_or(REPO_URL)
 }
 
+/// Which repository the check asks: the override only ever applies to a
+/// non-release build.
+fn update_repo(release: bool, override_repo: Option<String>) -> String {
+    match override_repo {
+        Some(r) if !release && !r.trim().is_empty() => r,
+        _ => repo().to_string(),
+    }
+}
+
 /// True when this build is the shipped artifact of a tagged release:
 /// `scripts/bundle.sh` sets `APATURE_RELEASE=1` when it builds one.
-const RELEASE_BUILD: bool = option_env!("APATURE_RELEASE").is_some();
+pub(crate) const RELEASE_BUILD: bool = option_env!("APATURE_RELEASE").is_some();
 
 /// The version this build calls itself for the update check. Local and
 /// ad-hoc builds made by `scripts/bundle.sh` / `scripts/dmg.sh` carry
@@ -40,7 +49,16 @@ const RELEASE_BUILD: bool = option_env!("APATURE_RELEASE").is_some();
 /// `APATURE_UPDATE_BUILD` (read at run time) pretends to be another build
 /// number, for testing the check without rebuilding.
 pub fn current_version() -> String {
-    let fake = std::env::var("APATURE_UPDATE_BUILD").ok();
+    // The test hooks below are for local builds only. A shipped release
+    // ignores them: whoever can set the app's environment (a launch
+    // agent, a wrapper) must not be able to point the updater at another
+    // repository or make it believe it is an old build, because the
+    // digest it checks comes from that same repository's release notes.
+    let fake = if RELEASE_BUILD {
+        None
+    } else {
+        std::env::var("APATURE_UPDATE_BUILD").ok()
+    };
     match fake.as_deref() {
         Some(fake) => version_for(env!("CARGO_PKG_VERSION"), Some(fake)),
         None => version_stamped(
@@ -257,7 +275,8 @@ pub fn pick(releases: &serde_json::Value, current: &str, beta: bool) -> Option<U
 /// pre-releases. Blocking; call from a thread.
 pub fn check(current: &str, beta: bool) -> Result<Option<Update>, String> {
     // APATURE_UPDATE_REPO lets a test point at another public repository.
-    let repo = std::env::var("APATURE_UPDATE_REPO").unwrap_or_else(|_| repo().to_string());
+    // Release builds ignore it (see current_version).
+    let repo = update_repo(RELEASE_BUILD, std::env::var("APATURE_UPDATE_REPO").ok());
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=30");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(
@@ -321,6 +340,20 @@ mod tests {
     fn repo_comes_from_bug_report_url() {
         assert_eq!(repo(), "Salcedoandrew/salcedos-apature");
         assert_eq!(format!("https://github.com/{}", repo()), REPO_URL);
+    }
+
+    #[test]
+    fn a_release_build_ignores_the_update_repo_override() {
+        assert_eq!(
+            update_repo(true, Some("attacker/apature".into())),
+            "Salcedoandrew/salcedos-apature"
+        );
+        assert_eq!(
+            update_repo(false, Some("someone/apature".into())),
+            "someone/apature"
+        );
+        assert_eq!(update_repo(false, None), repo());
+        assert_eq!(update_repo(false, Some("  ".into())), repo());
     }
 
     #[test]
