@@ -378,6 +378,9 @@ fn main() -> Result<()> {
                 "folder" => Kind::Folder,
                 other => anyhow::bail!("--protocol must be ftp, ftps, sftp or folder, not {other}"),
             };
+            if let Some(w) = cleartext_warning(kind) {
+                eprintln!("warning: {w}");
+            }
             if kind != Kind::Folder && (host.is_empty() || user.is_empty()) {
                 anyhow::bail!("--host and --user are needed for {protocol}");
             }
@@ -1284,5 +1287,32 @@ mod secret_tests {
         assert_eq!((s.as_str(), w), ("from-env", None));
         let (s, w) = pick_secret(None, None, None);
         assert_eq!((s.as_str(), w), ("", None));
+    }
+}
+
+/// Plain FTP sends the password and the photos unencrypted, where anyone
+/// on the path can read both. The other protocols do not.
+fn cleartext_warning(kind: apature_deliver::Kind) -> Option<&'static str> {
+    match kind {
+        apature_deliver::Kind::Ftp => Some(
+            "plain FTP sends your password and photos unencrypted; \
+             prefer ftps or sftp if the desk offers either",
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cleartext_tests {
+    use super::cleartext_warning;
+    use apature_deliver::Kind;
+
+    #[test]
+    fn only_plain_ftp_warns() {
+        let w = cleartext_warning(Kind::Ftp).expect("ftp warns");
+        assert!(w.contains("unencrypted"), "{w}");
+        for kind in [Kind::Ftps, Kind::Sftp, Kind::Folder] {
+            assert_eq!(cleartext_warning(kind), None, "{kind:?}");
+        }
     }
 }

@@ -487,6 +487,11 @@ fn body(app: &mut App, ctx: &egui::Context, t: &Theme, cmds: &mut Vec<Command>) 
                                 }
                             });
                             ui.end_row();
+                            if d.kind == apature_deliver::Kind::Ftp {
+                                ui.label(RichText::new("").size(12.0));
+                                ui.label(RichText::new("Plain FTP sends your password and photos unencrypted. Prefer FTPS or SFTP if the desk offers either.").size(11.0).color(t.reject));
+                                ui.end_row();
+                            }
                             let is_folder = d.kind == apature_deliver::Kind::Folder;
                             if !is_folder {
                                 ui.label(RichText::new("Host").size(12.0).color(t.text2));
