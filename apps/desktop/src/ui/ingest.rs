@@ -394,10 +394,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
                 ui.label(RichText::new(line).size(12.0).color(t.text2));
                 if let Some(rep) = &r.done {
                     let ok = rep.all_verified(plan);
+                    let content_ok = rep.content_verified(plan);
                     let msg = completion_summary(rep, plan);
                     let color = if ok {
                         t.text
-                    } else if rep.files_failed() == 0 && !rep.scan_warnings.is_empty() {
+                    } else if content_ok || rep.files_failed() == 0 {
                         t.star
                     } else {
                         t.reject
@@ -413,7 +414,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, t: &Theme) {
                         ui.label(RichText::new(format!("assignment pad applied → {files} files{}", if failed > 0 { format!(", {failed} failed") } else { String::new() })).size(11.0).color(t.text2));
                     }
                     ui.horizontal(|ui| {
-                        if ok && ui.button("Open the ingested folder").clicked() {
+                        if content_ok && ui.button("Open the ingested folder").clicked() {
                             cmds.push(Command::IngestOpenResult);
                         }
                         if ok && app.ingest.opts.source.starts_with("/Volumes") && ui.button("Eject the card").clicked() {
@@ -464,36 +465,68 @@ pub(crate) fn completion_summary(
     rep: &apature_ingest::Report,
     plan: &apature_ingest::Plan,
 ) -> String {
-    if rep.cancelled {
-        format!("Cancelled after {} files.", rep.outcomes.len())
-    } else if rep.all_verified(plan) {
-        format!(
+    use apature_ingest::Outcome;
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    match rep.outcome(plan) {
+        Outcome::Cancelled => format!("Cancelled after {} files.", rep.outcomes.len()),
+        Outcome::Verified => format!(
             "Every file verified at every destination · {} in {:.0} s · {:.0} MB/s",
             human_bytes(rep.bytes_copied),
             rep.elapsed_secs,
             rep.bytes_copied as f64 / rep.elapsed_secs.max(0.001) / 1e6
-        )
-    } else if rep.files_failed() == 0 && !rep.scan_warnings.is_empty() {
-        format!(
+        ),
+        Outcome::CompletedWithSkips => format!(
+            "Every file verified at every destination · {} already ingested and skipped · {} in {:.0} s",
+            plan.skipped.len(),
+            human_bytes(rep.bytes_copied),
+            rep.elapsed_secs
+        ),
+        Outcome::DurabilityWarning => format!(
+            "Copied and verified, but {} destination{} refused a full flush; the copies may not have reached the media yet.",
+            rep.warnings.len(),
+            plural(rep.warnings.len())
+        ),
+        Outcome::HistoryNotSaved => {
+            "Copied and verified, but the list of imported photos could not be saved; \"Only new\" may offer them again.".into()
+        }
+        Outcome::Incomplete if !rep.scan_warnings.is_empty() => format!(
             "Copied {} file{}, but the source scan was incomplete ({} warning{} — some folders could not be read).",
             rep.files_ok(),
-            if rep.files_ok() == 1 { "" } else { "s" },
+            plural(rep.files_ok()),
             rep.scan_warnings.len(),
-            if rep.scan_warnings.len() == 1 { "" } else { "s" },
-        )
-    } else {
-        format!(
+            plural(rep.scan_warnings.len()),
+        ),
+        Outcome::Incomplete => {
+            let blocking = plan
+                .skipped
+                .iter()
+                .filter(|s| s.kind.blocks_success())
+                .count();
+            if blocking > 0 {
+                format!(
+                    "Copied {} file{}, but {} file{} could not be read and {} skipped — ingest incomplete, do not erase the card.",
+                    rep.files_ok(),
+                    plural(rep.files_ok()),
+                    blocking,
+                    plural(blocking),
+                    if blocking == 1 { "was" } else { "were" },
+                )
+            } else {
+                "Nothing was ingested.".into()
+            }
+        }
+        Outcome::Failed => format!(
             "{} file{} failed. The card has not been changed; fix the destination and ingest again (only new photos will copy).",
             rep.files_failed(),
-            if rep.files_failed() == 1 { "" } else { "s" }
-        )
+            plural(rep.files_failed())
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::completion_summary;
-    use apature_ingest::{FileOutcome, Plan, Report};
+    use apature_ingest::{Entry, FileOutcome, Plan, Report, Skip, SkipKind};
     use std::path::PathBuf;
 
     #[test]
@@ -516,5 +549,54 @@ mod tests {
         let summary = completion_summary(&rep, &plan);
         assert!(summary.contains("incomplete"), "{summary}");
         assert!(summary.contains("1 warning"), "{summary}");
+    }
+
+    #[test]
+    fn unreadable_skips_and_durability_warnings_surface_in_completion_summary() {
+        // Brief item 6: neither state may read as unconditional success.
+        let entry = Entry {
+            source: PathBuf::from("/card/A.JPG"),
+            size: 1,
+            primary: PathBuf::from("/dest/A.JPG"),
+            secondary: None,
+            item: 0,
+            fingerprint: None,
+            companion: false,
+            primary_resume: false,
+            secondary_resume: false,
+        };
+        let rep = Report {
+            outcomes: vec![FileOutcome {
+                source: PathBuf::from("/card/A.JPG"),
+                verified: vec![PathBuf::from("/dest/A.JPG")],
+                failed: Vec::new(),
+                warnings: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let plan = Plan {
+            entries: vec![entry.clone()],
+            skipped: vec![Skip {
+                source: PathBuf::from("/card/B.JPG"),
+                reason: "could not read file size".into(),
+                kind: SkipKind::UnreadableSource,
+            }],
+            ..Default::default()
+        };
+        assert!(!rep.all_verified(&plan));
+        let summary = completion_summary(&rep, &plan);
+        assert!(summary.contains("incomplete"), "{summary}");
+        assert!(summary.contains("do not erase"), "{summary}");
+
+        let clean = Plan {
+            entries: vec![entry],
+            ..Default::default()
+        };
+        let mut warned = rep.clone();
+        warned.warnings = vec!["fsynced only".into()];
+        assert!(!warned.all_verified(&clean));
+        assert!(warned.content_verified(&clean));
+        let summary = completion_summary(&warned, &clean);
+        assert!(summary.contains("refused a full flush"), "{summary}");
     }
 }

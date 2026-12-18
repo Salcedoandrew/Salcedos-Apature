@@ -95,6 +95,13 @@ pub struct Entry {
     pub fingerprint: Option<String>,
     /// A voice memo or sidecar that travels with the photo, not a photo.
     pub companion: bool,
+    /// The primary destination already holds this exact content (full
+    /// SHA-256 equal to the source): a verified resume of an interrupted
+    /// ingest, reused instead of copied again. Only under the `Refuse`
+    /// collision policy; `Suffix` still renames, as the user asked.
+    pub primary_resume: bool,
+    /// Same, for the secondary destination.
+    pub secondary_resume: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,10 +110,41 @@ pub struct Collision {
     pub reason: String,
 }
 
+/// Why a file was left out of the plan, structurally — the reason string
+/// is for the photographer, this is what success reporting keys on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipKind {
+    /// Full-digest-confirmed duplicate of an earlier verified ingest.
+    /// Accounted for: does not block success or ejection.
+    AlreadyIngested,
+    /// The source could not be read (e.g. its size is unknown).
+    UnreadableSource,
+    /// The quick fingerprint could not be read under "only new".
+    FingerprintFailure,
+    /// A voice memo or sidecar exists but could not be read.
+    CompanionUnreadable,
+    /// Left out by policy or choice (Copy Photos collision handling).
+    Excluded,
+}
+
+impl SkipKind {
+    /// A required file was not copied and not accounted for: the run
+    /// cannot be called an unconditional success.
+    pub fn blocks_success(self) -> bool {
+        matches!(
+            self,
+            SkipKind::UnreadableSource
+                | SkipKind::FingerprintFailure
+                | SkipKind::CompanionUnreadable
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skip {
     pub source: PathBuf,
     pub reason: String,
+    pub kind: SkipKind,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -314,6 +352,7 @@ fn companions_with(
                 failed.push(Skip {
                     source: p,
                     reason: format!("could not read companion: {e}"),
+                    kind: SkipKind::CompanionUnreadable,
                 });
                 break;
             }
@@ -326,6 +365,7 @@ fn companions_with(
         CompanionStat::Failed(e) => failed.push(Skip {
             source: sc,
             reason: format!("could not read companion: {e}"),
+            kind: SkipKind::CompanionUnreadable,
         }),
     }
     (out, failed)
@@ -390,13 +430,37 @@ fn place(
         .secondary
         .as_ref()
         .map(|s| s.join(folder_rel).join(name));
-    for dest in std::iter::once(&primary).chain(secondary.iter()) {
-        if dest.exists() {
-            plan.collisions.push(Collision {
-                destination: dest.clone(),
-                reason: "already exists at the destination".into(),
-            });
-        } else if let Some(other) = seen_dest.get(dest) {
+    // Verified resume: under `Refuse`, a destination that already holds
+    // the source's exact bytes (full SHA-256, checked here and again at
+    // run time) is the good copy from an interrupted ingest, not a
+    // collision. Different bytes, a directory, or an unreadable file
+    // stay collisions and are never touched.
+    let mut source_hash: Option<Option<String>> = None;
+    let mut resume = |dest: &Path| -> bool {
+        if opts.on_collision != CollisionPolicy::Refuse {
+            return false;
+        }
+        let Ok(m) = std::fs::metadata(dest) else {
+            return false;
+        };
+        if !m.is_file() || m.len() != size {
+            return false;
+        }
+        let src_hash = source_hash
+            .get_or_insert_with(|| crate::copy::sha256_file(source).ok())
+            .clone();
+        match (src_hash, crate::copy::sha256_file(dest).ok()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    };
+    let mut primary_resume = false;
+    let mut secondary_resume = false;
+    let dests: Vec<(&PathBuf, bool)> = std::iter::once((&primary, false))
+        .chain(secondary.iter().map(|d| (d, true)))
+        .collect();
+    for (dest, is_secondary) in dests {
+        if let Some(other) = seen_dest.get(dest) {
             plan.collisions.push(Collision {
                 destination: dest.clone(),
                 reason: format!(
@@ -405,6 +469,19 @@ fn place(
                     source.display()
                 ),
             });
+        } else if dest.exists() || std::fs::symlink_metadata(dest).is_ok() {
+            if resume(dest) {
+                if is_secondary {
+                    secondary_resume = true;
+                } else {
+                    primary_resume = true;
+                }
+            } else {
+                plan.collisions.push(Collision {
+                    destination: dest.clone(),
+                    reason: "already exists at the destination".into(),
+                });
+            }
         }
         seen_dest.insert(dest.clone(), source.to_path_buf());
     }
@@ -420,6 +497,8 @@ fn place(
         // photo and are never looked up on their own.
         fingerprint,
         companion,
+        primary_resume,
+        secondary_resume,
     });
 }
 
@@ -607,6 +686,7 @@ fn build_plan_with(
                 plan.skipped.push(Skip {
                     source: v.path.clone(),
                     reason: "could not read file size".into(),
+                    kind: SkipKind::UnreadableSource,
                 });
                 continue;
             };
@@ -614,18 +694,39 @@ fn build_plan_with(
             let fp = fingerprint(&v.path);
             if opts.only_new {
                 match &fp {
-                    Ok(fp) if ledger.contains(fp) => {
-                        plan.skipped.push(Skip {
-                            source: v.path.clone(),
-                            reason: "already ingested".into(),
-                        });
-                        continue;
+                    Ok(fp) => {
+                        // The fingerprint is a candidate lookup only:
+                        // sampled ends can match a different file. Skip
+                        // only when the full digest matches a recorded
+                        // one; legacy records without a digest never skip.
+                        let digests = ledger.digests_for(fp);
+                        if !digests.is_empty() {
+                            match crate::copy::sha256_file(&v.path) {
+                                Ok(h) if digests.contains(&h.as_str()) => {
+                                    plan.skipped.push(Skip {
+                                        source: v.path.clone(),
+                                        reason: "already ingested".into(),
+                                        kind: SkipKind::AlreadyIngested,
+                                    });
+                                    continue;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    plan.skipped.push(Skip {
+                                        source: v.path.clone(),
+                                        reason: format!("unreadable: {e}"),
+                                        kind: SkipKind::FingerprintFailure,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         plan.skipped.push(Skip {
                             source: v.path.clone(),
                             reason: format!("unreadable: {e}"),
+                            kind: SkipKind::FingerprintFailure,
                         });
                         continue;
                     }
@@ -1244,7 +1345,10 @@ mod tests {
         ));
         // Ledger skips already-ingested files.
         let mut ledger = Ledger::in_memory();
-        ledger.insert(fingerprint(&src.join("DSC_0002.NEF")).unwrap());
+        ledger.record(
+            &fingerprint(&src.join("DSC_0002.NEF")).unwrap(),
+            &crate::copy::sha256_file(&src.join("DSC_0002.NEF")).unwrap(),
+        );
         let opts3 = Options {
             only_new: true,
             primary: t.path().join("Fresh"),

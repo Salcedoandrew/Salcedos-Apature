@@ -33,7 +33,7 @@ pub use photocopy::{
 };
 pub use plan::{
     build_plan, example_names, today, Collision, CollisionPolicy, Entry, FileFilter, Options, Plan,
-    Skip,
+    Skip, SkipKind,
 };
-pub use run::{run, Event, FileOutcome, Report};
+pub use run::{run, Event, FileOutcome, Outcome, Report};
 pub use template::Facts;
