@@ -5,6 +5,12 @@ All notable, user-visible changes. Versions follow semantic versioning;
 
 ## [Unreleased]
 
+### Fixed
+- Retrying an ingest that partly failed no longer collides with the good copies already at the destination. Files that match the card exactly are reused and verified, only the missing files and destinations are copied, and a different file with the same name is never touched.
+- "Only new photos" no longer skips a photo just because its first and last pieces match an earlier import. A photo is skipped only when its full contents match a previously verified copy. Photos imported by older versions may be offered once more, then they are recorded properly.
+- A backup copy is now checked against the original verified digest. If the primary copy changes before the backup is made, the backup is not published and the ingest does not count as complete.
+- An ingest with unreadable or skipped files no longer reports full success or says the card is safe to eject. The result now says plainly whether it verified, finished with skips, hit a durability or history warning, or is incomplete.
+
 ## [0.2.6] — 2026-12-10
 
 ### Fixed
