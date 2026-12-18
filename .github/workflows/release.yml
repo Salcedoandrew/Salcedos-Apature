@@ -61,7 +61,7 @@ jobs:
           fi
       - name: Release notes from the changelog
         run: |
-          awk '/^## \[/{n++} n==1' CHANGELOG.md > notes.md
+          bash tools/release-notes.sh "${GITHUB_REF_NAME}" > notes.md
           printf '\n**SHA-256** of the disk image: `%s`\n' "$(shasum -a 256 target/bundle/Apature-*.dmg | cut -d' ' -f1)" >> notes.md
           if ! security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
             printf '\n> This build is ad-hoc signed. Right-click › Open the first time, or wait for a notarised build.\n' >> notes.md
