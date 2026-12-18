@@ -142,7 +142,7 @@ impl Ledger {
             entries: self.seen.iter().map(String::as_str).collect(),
         };
         let tmp = p.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string(&body)?)?;
+        apature_core::write_private(&tmp, serde_json::to_string(&body)?.as_bytes())?;
         fs::rename(tmp, p)
     }
 }

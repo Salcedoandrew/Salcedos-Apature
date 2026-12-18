@@ -9,6 +9,7 @@ All notable, user-visible changes. Versions follow semantic versioning;
 - Release builds no longer hand the signing and notarisation secrets to every step of the job. Only the steps that import the certificate and store the notary credentials see them, checkouts no longer leave a token in the repository config for build scripts to read, and the temporary signing keychain gets a fresh password each run instead of a fixed one.
 - The command line tool can now take a delivery password from standard input with `--password-stdin`, so it stays out of the process list and shell history. `--password` still works but warns that it exposes the password both ways.
 - A shipped release now ignores the update test hooks in its environment. Nothing that can set the app's environment can point the updater at a different repository, make it think it is an older build, or choose what opens the new app after an update.
+- The settings file, the delivery and ingest ledgers and the log are now readable only by your account. They hold delivery hosts and user names, folder paths and caption history, and the default permissions left them readable by every other account on the Mac. Files written by older versions are tightened the next time they are saved.
 
 ## [0.2.7] — 2026-12-18
 

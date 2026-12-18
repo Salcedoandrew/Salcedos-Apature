@@ -333,10 +333,8 @@ fn init_logging() {
         {
             let _ = std::fs::rename(&path, dir.join("apature.log.1"));
         }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
+        // Owner-only: the log records hosts, folders and file names.
+        apature_core::open_private_append(&path)
     });
     struct Tee(Option<std::fs::File>);
     impl Write for Tee {

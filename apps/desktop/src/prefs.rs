@@ -361,7 +361,9 @@ impl Prefs {
             }
         };
         let tmp = p.with_extension("json.tmp");
-        if let Err(e) = fs::write(&tmp, text) {
+        // Owner-only: prefs hold delivery hosts, user names, key file
+        // paths and caption history (never passwords; those are Keychain).
+        if let Err(e) = apature_core::write_private(&tmp, text.as_bytes()) {
             log::error!("could not save prefs: cannot write {}: {e}", tmp.display());
             return;
         }

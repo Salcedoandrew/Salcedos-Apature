@@ -16,4 +16,4 @@ pub mod tiff;
 pub use folder::{scan, ScanError, ScanOptions, ScanResult};
 pub use item::{Kind, PhotoItem, Variant};
 pub use marks::{ColorClass, ColorClassScheme, Marks, Rating};
-pub use paths::project_dirs;
+pub use paths::{open_private_append, project_dirs, write_private};
