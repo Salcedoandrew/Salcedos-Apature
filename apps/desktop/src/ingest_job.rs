@@ -111,7 +111,10 @@ impl IngestJobs {
                     let _ = tx.send(Msg::Event(e));
                     ctx.request_repaint();
                 });
-                let all_ok = report.all_verified(&plan);
+                // The pad acts on the copies themselves, so content
+                // verification is the gate — durability/history warnings
+                // (which block ejection) do not block it.
+                let all_ok = report.content_verified(&plan);
                 // The pad borrows the report, so it is computed before the
                 // report is sent — but the message still goes out after
                 // it, as before.

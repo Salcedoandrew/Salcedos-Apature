@@ -716,7 +716,7 @@ fn ingest(
     preserve_folders: bool,
     copy_companions: bool,
 ) -> Result<()> {
-    use apature_ingest::{build_plan, run, CollisionPolicy, Event, Ledger, Options};
+    use apature_ingest::{build_plan, run, CollisionPolicy, Event, Ledger, Options, Outcome};
     use std::time::Instant;
     let t_start = Instant::now();
     let day = match day {
@@ -792,10 +792,19 @@ fn ingest(
     });
     println!(
         "{}: {} ok, {} failed, {:.1} MB in {:.1} s",
-        if report.all_verified(&plan) {
-            "every file verified at every destination"
-        } else {
-            "INCOMPLETE"
+        match report.outcome(&plan) {
+            Outcome::Verified => "every file verified at every destination",
+            Outcome::CompletedWithSkips => {
+                "every file verified; already-ingested files skipped"
+            }
+            Outcome::DurabilityWarning => {
+                "verified, but a destination refused a full flush"
+            }
+            Outcome::HistoryNotSaved => {
+                "verified, but the ingest history could not be saved"
+            }
+            Outcome::Cancelled => "CANCELLED",
+            Outcome::Incomplete | Outcome::Failed => "INCOMPLETE",
         },
         report.files_ok(),
         report.files_failed(),

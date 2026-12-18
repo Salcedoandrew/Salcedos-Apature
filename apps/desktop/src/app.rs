@@ -2707,6 +2707,14 @@ impl App {
                         .as_ref()
                         .map(|p| rep.all_verified(p))
                         .unwrap_or(false);
+                    // Content verified but with a durability/history
+                    // warning: opening the folder is fine, ejection is not.
+                    let content_ok = self
+                        .ingest
+                        .plan
+                        .as_ref()
+                        .map(|p| rep.content_verified(p))
+                        .unwrap_or(false);
                     if let Some(e) = &rep.ledger_error {
                         log::warn!("ingest ledger not saved: {e}");
                         self.toast(
@@ -2717,7 +2725,8 @@ impl App {
                             ),
                         );
                     }
-                    let open_after = ok && self.prefs.open_after_ingest && !self.ingest.apply_pad;
+                    let open_after =
+                        content_ok && self.prefs.open_after_ingest && !self.ingest.apply_pad;
                     if let Some(r) = self.ingest.running.as_mut() {
                         let scan_warns = rep.scan_warnings.len();
                         let files_failed = rep.files_failed();
@@ -2728,6 +2737,13 @@ impl App {
                                 "Ingest incomplete: {} files copied, {scan_warns} scan warning(s)",
                                 rep.files_ok()
                             )
+                        } else if content_ok {
+                            format!(
+                                "Ingest finished with warnings: {} files verified",
+                                rep.files_ok()
+                            )
+                        } else if files_failed == 0 {
+                            "Ingest incomplete: some files were not copied".into()
                         } else {
                             format!("Ingest finished with {files_failed} failed file(s)")
                         };
@@ -2744,7 +2760,7 @@ impl App {
                         self.toast(
                             if ok {
                                 ui::toasts::Kind::Info
-                            } else if scan_warns > 0 && files_failed == 0 {
+                            } else if files_failed == 0 {
                                 ui::toasts::Kind::Warn
                             } else {
                                 ui::toasts::Kind::Error

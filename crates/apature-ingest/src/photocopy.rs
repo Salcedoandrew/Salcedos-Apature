@@ -15,7 +15,9 @@ use apature_metadata::{iptc, xmp, Iptc};
 use rayon::prelude::*;
 
 use crate::copy::{copy_verified, is_optional_step_unsupported, IngestError, SyncQuality};
-use crate::plan::{civil_from_days, facts_for, stat_companion, CompanionStat, PlanError, Skip};
+use crate::plan::{
+    civil_from_days, facts_for, stat_companion, CompanionStat, PlanError, Skip, SkipKind,
+};
 use crate::template::{expand, sanitize_component, Facts};
 
 /// What to do when a file of that name is already at the destination.
@@ -242,6 +244,7 @@ fn plan_copy_with(
             plan.skipped.push(Skip {
                 source: item.path().to_path_buf(),
                 reason: "no destination folder".into(),
+                kind: SkipKind::Excluded,
             });
             continue;
         };
@@ -269,6 +272,7 @@ fn plan_copy_with(
             plan.skipped.push(Skip {
                 source: source.to_path_buf(),
                 reason: "could not read file size".into(),
+                kind: SkipKind::UnreadableSource,
             });
             continue 'photos;
         }
@@ -283,6 +287,7 @@ fn plan_copy_with(
                     plan.skipped.push(Skip {
                         source: sc,
                         reason: format!("could not read companion: {err}"),
+                        kind: SkipKind::CompanionUnreadable,
                     });
                     continue 'photos;
                 }
@@ -346,6 +351,7 @@ fn plan_copy_with(
             plan.skipped.push(Skip {
                 source: item.path().to_path_buf(),
                 reason: reason.into(),
+                kind: SkipKind::Excluded,
             });
             continue;
         }

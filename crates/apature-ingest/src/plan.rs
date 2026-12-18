@@ -110,10 +110,41 @@ pub struct Collision {
     pub reason: String,
 }
 
+/// Why a file was left out of the plan, structurally — the reason string
+/// is for the photographer, this is what success reporting keys on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipKind {
+    /// Full-digest-confirmed duplicate of an earlier verified ingest.
+    /// Accounted for: does not block success or ejection.
+    AlreadyIngested,
+    /// The source could not be read (e.g. its size is unknown).
+    UnreadableSource,
+    /// The quick fingerprint could not be read under "only new".
+    FingerprintFailure,
+    /// A voice memo or sidecar exists but could not be read.
+    CompanionUnreadable,
+    /// Left out by policy or choice (Copy Photos collision handling).
+    Excluded,
+}
+
+impl SkipKind {
+    /// A required file was not copied and not accounted for: the run
+    /// cannot be called an unconditional success.
+    pub fn blocks_success(self) -> bool {
+        matches!(
+            self,
+            SkipKind::UnreadableSource
+                | SkipKind::FingerprintFailure
+                | SkipKind::CompanionUnreadable
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skip {
     pub source: PathBuf,
     pub reason: String,
+    pub kind: SkipKind,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -321,6 +352,7 @@ fn companions_with(
                 failed.push(Skip {
                     source: p,
                     reason: format!("could not read companion: {e}"),
+                    kind: SkipKind::CompanionUnreadable,
                 });
                 break;
             }
@@ -333,6 +365,7 @@ fn companions_with(
         CompanionStat::Failed(e) => failed.push(Skip {
             source: sc,
             reason: format!("could not read companion: {e}"),
+            kind: SkipKind::CompanionUnreadable,
         }),
     }
     (out, failed)
@@ -653,6 +686,7 @@ fn build_plan_with(
                 plan.skipped.push(Skip {
                     source: v.path.clone(),
                     reason: "could not read file size".into(),
+                    kind: SkipKind::UnreadableSource,
                 });
                 continue;
             };
@@ -672,6 +706,7 @@ fn build_plan_with(
                                     plan.skipped.push(Skip {
                                         source: v.path.clone(),
                                         reason: "already ingested".into(),
+                                        kind: SkipKind::AlreadyIngested,
                                     });
                                     continue;
                                 }
@@ -680,6 +715,7 @@ fn build_plan_with(
                                     plan.skipped.push(Skip {
                                         source: v.path.clone(),
                                         reason: format!("unreadable: {e}"),
+                                        kind: SkipKind::FingerprintFailure,
                                     });
                                     continue;
                                 }
@@ -690,6 +726,7 @@ fn build_plan_with(
                         plan.skipped.push(Skip {
                             source: v.path.clone(),
                             reason: format!("unreadable: {e}"),
+                            kind: SkipKind::FingerprintFailure,
                         });
                         continue;
                     }

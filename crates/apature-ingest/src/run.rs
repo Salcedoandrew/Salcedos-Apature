@@ -71,6 +71,24 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+/// End state of an ingest run; see [`Report::outcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Every planned file verified at every destination.
+    Verified,
+    /// Verified, plus validated already-ingested files skipped.
+    CompletedWithSkips,
+    /// Content verified, but a destination refused the full flush.
+    DurabilityWarning,
+    /// Content verified, but saving the ingest history failed.
+    HistoryNotSaved,
+    /// Something required was not copied or not accounted for.
+    Incomplete,
+    Cancelled,
+    /// At least one planned copy failed.
+    Failed,
+}
+
 impl Report {
     pub fn files_ok(&self) -> usize {
         self.outcomes.iter().filter(|o| o.failed.is_empty()).count()
@@ -81,14 +99,61 @@ impl Report {
             .filter(|o| !o.failed.is_empty())
             .count()
     }
-    /// True only when the scan completed without warnings and every planned
-    /// file reached every destination.
+    /// The honest end state of the run against its plan (brief item 6):
+    /// planned-copy success is separated from source completeness,
+    /// weaker-flush durability, and history-save failure.
+    pub fn outcome(&self, plan: &Plan) -> Outcome {
+        if self.cancelled {
+            return Outcome::Cancelled;
+        }
+        if self.files_failed() > 0 {
+            return Outcome::Failed;
+        }
+        if self.outcomes.len() != plan.entries.len()
+            || !plan.warnings.is_empty()
+            || !self.scan_warnings.is_empty()
+            || plan.skipped.iter().any(|s| s.kind.blocks_success())
+            || (plan.entries.is_empty() && plan.skipped.is_empty())
+        {
+            // Unreadable required files, an incomplete scan, a run that
+            // did not cover the plan, or nothing accounted for at all.
+            return Outcome::Incomplete;
+        }
+        if !self.warnings.is_empty() {
+            return Outcome::DurabilityWarning;
+        }
+        if self.ledger_error.is_some() {
+            return Outcome::HistoryNotSaved;
+        }
+        if !plan.skipped.is_empty() {
+            // Only validated already-ingested skips reach here.
+            return Outcome::CompletedWithSkips;
+        }
+        Outcome::Verified
+    }
+
+    /// Every required file's content is verified at every destination
+    /// (or was already ingested and digest-confirmed), whatever the
+    /// durability or history-save state. This is the gate for acting on
+    /// the copies themselves, e.g. applying an IPTC pad.
+    pub fn content_verified(&self, plan: &Plan) -> bool {
+        matches!(
+            self.outcome(plan),
+            Outcome::Verified
+                | Outcome::CompletedWithSkips
+                | Outcome::DurabilityWarning
+                | Outcome::HistoryNotSaved
+        )
+    }
+
+    /// Unconditional success, safe to eject the card on: content
+    /// verified, full flushes, history saved. Validated already-ingested
+    /// skips are accounted for and do not block it.
     pub fn all_verified(&self, plan: &Plan) -> bool {
-        !self.cancelled
-            && plan.warnings.is_empty()
-            && self.scan_warnings.is_empty()
-            && self.outcomes.len() == plan.entries.len()
-            && self.outcomes.iter().all(|o| o.failed.is_empty())
+        matches!(
+            self.outcome(plan),
+            Outcome::Verified | Outcome::CompletedWithSkips
+        )
     }
 }
 
@@ -422,7 +487,12 @@ mod tests {
         };
         let plan = build_plan(&opts, &ledger).unwrap();
         let report = run(&plan, &mut ledger, &AtomicBool::new(false), |_| {});
-        assert!(report.all_verified(&plan), "the copy itself succeeded");
+        assert!(report.content_verified(&plan), "the copy itself succeeded");
+        assert!(
+            !report.all_verified(&plan),
+            "but a failed history save is not unconditional success"
+        );
+        assert_eq!(report.outcome(&plan), Outcome::HistoryNotSaved);
         assert!(
             report.ledger_error.is_some(),
             "the save failure is in the report: {report:?}"
@@ -742,6 +812,106 @@ mod tests {
         .unwrap();
         let r2 = run(&plan2, &mut Ledger::in_memory(), &cancel, |_| {});
         assert!(r2.cancelled && r2.outcomes.is_empty());
+    }
+
+    #[test]
+    fn skipped_unreadable_files_block_all_verified() {
+        // Brief item 6: a required file the planner skipped as unreadable
+        // must not produce unconditional success (or auto-eject), even
+        // when every planned copy verified. A validated already-ingested
+        // skip is accounted for and does not block.
+        use crate::plan::{Entry, Plan, Skip, SkipKind};
+        let entry = Entry {
+            source: PathBuf::from("/card/A.JPG"),
+            size: 1,
+            primary: PathBuf::from("/dest/A.JPG"),
+            secondary: None,
+            item: 0,
+            fingerprint: None,
+            companion: false,
+            primary_resume: false,
+            secondary_resume: false,
+        };
+        let outcome = FileOutcome {
+            source: PathBuf::from("/card/A.JPG"),
+            verified: vec![PathBuf::from("/dest/A.JPG")],
+            failed: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let report = Report {
+            outcomes: vec![outcome],
+            ..Default::default()
+        };
+        let unreadable = Plan {
+            entries: vec![entry.clone()],
+            skipped: vec![Skip {
+                source: PathBuf::from("/card/B.JPG"),
+                reason: "could not read file size".into(),
+                kind: SkipKind::UnreadableSource,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            !report.all_verified(&unreadable),
+            "an unreadable skipped file blocks unconditional success"
+        );
+        let already = Plan {
+            entries: vec![entry],
+            skipped: vec![Skip {
+                source: PathBuf::from("/card/B.JPG"),
+                reason: "already ingested".into(),
+                kind: SkipKind::AlreadyIngested,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            report.all_verified(&already),
+            "a validated duplicate skip is accounted for"
+        );
+        // Nothing planned and nothing accounted for is not success.
+        assert!(!Report::default().all_verified(&Plan::default()));
+        // Weaker-flush durability and a failed history save are not
+        // unconditional success either.
+        let clean = Plan {
+            entries: vec![unreadable.entries[0].clone()],
+            ..Default::default()
+        };
+        let mut warned = report.clone();
+        warned.warnings = vec!["fsynced only".into()];
+        assert!(!warned.all_verified(&clean), "durability warning blocks");
+        let mut unsaved = report.clone();
+        unsaved.ledger_error = Some("disk full".into());
+        assert!(!unsaved.all_verified(&clean), "history-save failure blocks");
+        // The distinct states behind those booleans.
+        assert_eq!(report.outcome(&unreadable), Outcome::Incomplete);
+        assert_eq!(report.outcome(&already), Outcome::CompletedWithSkips);
+        assert_eq!(
+            Report::default().outcome(&Plan::default()),
+            Outcome::Incomplete
+        );
+        assert_eq!(warned.outcome(&clean), Outcome::DurabilityWarning);
+        assert!(warned.content_verified(&clean));
+        assert_eq!(unsaved.outcome(&clean), Outcome::HistoryNotSaved);
+        assert!(unsaved.content_verified(&clean));
+        // All-skipped with validated duplicates is complete and eject-safe.
+        let all_skipped = Plan {
+            skipped: already.skipped.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            Report::default().outcome(&all_skipped),
+            Outcome::CompletedWithSkips
+        );
+        assert!(Report::default().all_verified(&all_skipped));
+        // Cancelled and failed are their own states.
+        let cancelled = Report {
+            cancelled: true,
+            ..Default::default()
+        };
+        assert_eq!(cancelled.outcome(&clean), Outcome::Cancelled);
+        let mut failed = report.clone();
+        failed.outcomes[0].failed = vec![(PathBuf::from("/dest/A.JPG"), "boom".into())];
+        assert_eq!(failed.outcome(&clean), Outcome::Failed);
     }
 
     #[cfg(unix)]
