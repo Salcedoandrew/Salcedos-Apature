@@ -25,7 +25,7 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
-    tighten(path);
+    tighten_private(path);
     f.write_all(bytes)
 }
 
@@ -40,11 +40,15 @@ pub fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::F
         opts.mode(0o600);
     }
     let f = opts.open(path)?;
-    tighten(path);
+    tighten_private(path);
     Ok(f)
 }
 
-fn tighten(path: &std::path::Path) {
+/// Make an existing file owner-only (0600 on Unix), best effort. For
+/// copies and renames of state files — prefs backups, the damaged-prefs
+/// copy, the rotated log — which would otherwise keep the wider
+/// permissions an older build left on the original.
+pub fn tighten_private(path: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -84,5 +88,12 @@ mod tests {
         drop(f);
         assert_eq!(mode(&log), 0o600);
         assert_eq!(std::fs::read(&log).unwrap(), b"old\nnew\n");
+
+        // A backup copy of a wider file is tightened in place.
+        let bak = dir.path().join("prefs.json.bak-v1");
+        std::fs::copy(&p, &bak).unwrap();
+        std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o644)).unwrap();
+        tighten_private(&bak);
+        assert_eq!(mode(&bak), 0o600);
     }
 }

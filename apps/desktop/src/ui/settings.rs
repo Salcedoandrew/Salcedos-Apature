@@ -314,7 +314,9 @@ fn body(app: &mut App, ctx: &egui::Context, t: &Theme, cmds: &mut Vec<Command>) 
                     }
                     if ui.small_button("Reset all settings").on_hover_text("Keeps a copy as prefs.json.bak-reset; delivery passwords stay in the Keychain").clicked() {
                         if let Some(p) = crate::prefs::Prefs::path() {
-                            let _ = std::fs::copy(&p, p.with_extension("json.bak-reset"));
+                            let bak = p.with_extension("json.bak-reset");
+                            let _ = std::fs::copy(&p, &bak);
+                            apature_core::tighten_private(&bak);
                         }
                         app.prefs = crate::prefs::Prefs::default();
                         app.prefs_dirty = true;
