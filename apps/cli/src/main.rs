@@ -164,8 +164,10 @@ enum Cmd {
     },
     /// Move photos (all variants and sidecars) to the Trash.
     Trash { paths: Vec<PathBuf> },
-    /// Send files to a desk over FTP, FTPS or SFTP. Password from --password
-    /// or the APATURE_PASSWORD environment variable.
+    /// Send files to a desk over FTP, FTPS or SFTP. Password from
+    /// --password-stdin (safest), the APATURE_PASSWORD environment
+    /// variable, or --password (deprecated: visible in the process list
+    /// and shell history).
     Deliver {
         files: Vec<PathBuf>,
         /// Not needed for --protocol folder.
@@ -182,8 +184,15 @@ enum Cmd {
         dir: String,
         #[arg(long)]
         key_file: Option<PathBuf>,
-        #[arg(long)]
+        /// Deprecated: a password on the command line is visible to other
+        /// processes and lands in shell history. Use --password-stdin.
+        #[arg(long, conflicts_with = "password_stdin")]
         password: Option<String>,
+        /// Read the password (or key passphrase) from standard input, so
+        /// it never appears in the process list or shell history. One
+        /// trailing newline is ignored.
+        #[arg(long)]
+        password_stdin: bool,
     },
     Ingest {
         #[arg(long)]
@@ -359,6 +368,7 @@ fn main() -> Result<()> {
             dir,
             key_file,
             password,
+            password_stdin,
         } => {
             use apature_deliver::{send, Event, Kind, Target};
             let kind = match protocol.to_lowercase().as_str() {
@@ -368,6 +378,9 @@ fn main() -> Result<()> {
                 "folder" => Kind::Folder,
                 other => anyhow::bail!("--protocol must be ftp, ftps, sftp or folder, not {other}"),
             };
+            if let Some(w) = cleartext_warning(kind) {
+                eprintln!("warning: {w}");
+            }
             if kind != Kind::Folder && (host.is_empty() || user.is_empty()) {
                 anyhow::bail!("--host and --user are needed for {protocol}");
             }
@@ -380,9 +393,21 @@ fn main() -> Result<()> {
                 dir,
                 key_file,
             };
-            let secret = password
-                .or_else(|| std::env::var("APATURE_PASSWORD").ok())
-                .unwrap_or_default();
+            let from_stdin = if password_stdin {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("reading the password from standard input")?;
+                Some(buf)
+            } else {
+                None
+            };
+            let (secret, warning) =
+                pick_secret(password, from_stdin, std::env::var("APATURE_PASSWORD").ok());
+            if let Some(w) = warning {
+                eprintln!("warning: {w}");
+            }
             let rep = send(&target, &secret, &files, |e| match e {
                 Event::Sent { index, bytes } => {
                     println!("  ✓ {} ({bytes} bytes)", files[index].display())
@@ -1205,4 +1230,89 @@ fn cmd_export(
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Choose the delivery secret and say if the way it arrived is unsafe to
+/// keep using. Standard input wins, then the deprecated command-line
+/// value, then the environment. A trailing newline from a pipe or a
+/// here-string is not part of the password; nothing else is trimmed, so
+/// a password may still end in spaces.
+fn pick_secret(
+    argv: Option<String>,
+    stdin: Option<String>,
+    env: Option<String>,
+) -> (String, Option<&'static str>) {
+    if let Some(s) = stdin {
+        let s = s.strip_suffix('\n').unwrap_or(&s);
+        let s = s.strip_suffix('\r').unwrap_or(s);
+        return (s.to_string(), None);
+    }
+    if let Some(s) = argv {
+        return (
+            s,
+            Some(
+                "--password puts the password in the process list and shell \
+                 history; use --password-stdin or APATURE_PASSWORD instead",
+            ),
+        );
+    }
+    (env.unwrap_or_default(), None)
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::pick_secret;
+
+    #[test]
+    fn stdin_wins_and_loses_only_its_trailing_newline() {
+        let (s, w) = pick_secret(None, Some("hunter2 \r\n".into()), Some("from-env".into()));
+        assert_eq!(s, "hunter2 ");
+        assert_eq!(w, None);
+        let (s, _) = pick_secret(None, Some("no-newline".into()), None);
+        assert_eq!(s, "no-newline");
+    }
+
+    #[test]
+    fn argv_password_still_works_but_warns() {
+        let (s, w) = pick_secret(Some("hunter2".into()), None, Some("from-env".into()));
+        assert_eq!(s, "hunter2");
+        let w = w.expect("argv passwords warn");
+        assert!(w.contains("--password-stdin"), "{w}");
+        assert!(!w.contains("hunter2"), "the warning never repeats it");
+    }
+
+    #[test]
+    fn environment_is_the_fallback_and_absence_is_empty() {
+        let (s, w) = pick_secret(None, None, Some("from-env".into()));
+        assert_eq!((s.as_str(), w), ("from-env", None));
+        let (s, w) = pick_secret(None, None, None);
+        assert_eq!((s.as_str(), w), ("", None));
+    }
+}
+
+/// Plain FTP sends the password and the photos unencrypted, where anyone
+/// on the path can read both. The other protocols do not.
+fn cleartext_warning(kind: apature_deliver::Kind) -> Option<&'static str> {
+    match kind {
+        apature_deliver::Kind::Ftp => Some(
+            "plain FTP sends your password and photos unencrypted; \
+             prefer ftps or sftp if the desk offers either",
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cleartext_tests {
+    use super::cleartext_warning;
+    use apature_deliver::Kind;
+
+    #[test]
+    fn only_plain_ftp_warns() {
+        let w = cleartext_warning(Kind::Ftp).expect("ftp warns");
+        assert!(w.contains("unencrypted"), "{w}");
+        for kind in [Kind::Ftps, Kind::Sftp, Kind::Folder] {
+            assert_eq!(cleartext_warning(kind), None, "{kind:?}");
+        }
+    }
 }

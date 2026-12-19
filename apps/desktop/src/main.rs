@@ -331,12 +331,12 @@ fn init_logging() {
             .map(|m| m.len() > 5_000_000)
             .unwrap_or(false)
         {
-            let _ = std::fs::rename(&path, dir.join("apature.log.1"));
+            let rotated = dir.join("apature.log.1");
+            let _ = std::fs::rename(&path, &rotated);
+            apature_core::tighten_private(&rotated);
         }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
+        // Owner-only: the log records hosts, folders and file names.
+        apature_core::open_private_append(&path)
     });
     struct Tee(Option<std::fs::File>);
     impl Write for Tee {

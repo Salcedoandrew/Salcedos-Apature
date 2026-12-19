@@ -443,7 +443,7 @@ fn save_delivered(map: &HashMap<PathBuf, SentRecord>) {
         }
     };
     let tmp = p.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, t) {
+    if let Err(e) = apature_core::write_private(&tmp, t.as_bytes()) {
         log::error!(
             "could not save delivered.json: cannot write {}: {e}",
             tmp.display()

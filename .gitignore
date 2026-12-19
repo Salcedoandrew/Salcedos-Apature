@@ -14,3 +14,7 @@ docs/marketing/*.psd
 # RAW samples from raw.pixls.us for the preview extractor tests (tests/raw-samples/fetch.sh)
 /tests/raw-samples/*
 !/tests/raw-samples/fetch.sh
+
+# Local secrets: never commit env files (token audit 2026-12)
+.env*
+!.env.example

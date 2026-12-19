@@ -293,6 +293,7 @@ impl Prefs {
                     if !bak.exists() {
                         let _ = fs::copy(&p, &bak);
                     }
+                    apature_core::tighten_private(&bak);
                     (prefs, LoadOutcome::Migrated { from })
                 } else if from > PREFS_VERSION {
                     // Written by a newer Apature: keep it untouched and run
@@ -305,6 +306,7 @@ impl Prefs {
             Err(e) => {
                 let damaged = p.with_file_name("prefs.damaged.json");
                 let _ = fs::rename(&p, &damaged);
+                apature_core::tighten_private(&damaged);
                 (
                     Prefs::default(),
                     LoadOutcome::Damaged {
@@ -361,7 +363,9 @@ impl Prefs {
             }
         };
         let tmp = p.with_extension("json.tmp");
-        if let Err(e) = fs::write(&tmp, text) {
+        // Owner-only: prefs hold delivery hosts, user names, key file
+        // paths and caption history (never passwords; those are Keychain).
+        if let Err(e) = apature_core::write_private(&tmp, text.as_bytes()) {
             log::error!("could not save prefs: cannot write {}: {e}", tmp.display());
             return;
         }

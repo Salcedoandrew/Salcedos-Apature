@@ -314,7 +314,9 @@ fn body(app: &mut App, ctx: &egui::Context, t: &Theme, cmds: &mut Vec<Command>) 
                     }
                     if ui.small_button("Reset all settings").on_hover_text("Keeps a copy as prefs.json.bak-reset; delivery passwords stay in the Keychain").clicked() {
                         if let Some(p) = crate::prefs::Prefs::path() {
-                            let _ = std::fs::copy(&p, p.with_extension("json.bak-reset"));
+                            let bak = p.with_extension("json.bak-reset");
+                            let _ = std::fs::copy(&p, &bak);
+                            apature_core::tighten_private(&bak);
                         }
                         app.prefs = crate::prefs::Prefs::default();
                         app.prefs_dirty = true;
@@ -487,6 +489,11 @@ fn body(app: &mut App, ctx: &egui::Context, t: &Theme, cmds: &mut Vec<Command>) 
                                 }
                             });
                             ui.end_row();
+                            if d.kind == apature_deliver::Kind::Ftp {
+                                ui.label(RichText::new("").size(12.0));
+                                ui.label(RichText::new("Plain FTP sends your password and photos unencrypted. Prefer FTPS or SFTP if the desk offers either.").size(11.0).color(t.reject));
+                                ui.end_row();
+                            }
                             let is_folder = d.kind == apature_deliver::Kind::Folder;
                             if !is_folder {
                                 ui.label(RichText::new("Host").size(12.0).color(t.text2));

@@ -39,6 +39,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -47,6 +49,8 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libgtk-3-dev
       - name: Version in Cargo.toml matches the changelog
         run: bash tools/check-version.sh
+      - name: Workflow secret rules hold
+        run: python3 tools/check-workflow-secrets.py
       - run: cargo fmt --all --check
       # Clippy type-checks the desktop app too; its tests and full debug
       # build run on the Mac, where it ships.
@@ -70,6 +74,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -85,6 +91,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p apature --all-targets
@@ -101,6 +109,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p apature -p apature-cli
@@ -119,6 +129,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Branch, notes and version rules
         env:

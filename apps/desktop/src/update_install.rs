@@ -447,6 +447,18 @@ fn shell_quote(s: &str) -> String {
 
 /// The script that does the swap, once this process is gone.
 fn swap_script(swap: &Swap) -> String {
+    // APATURE_SWAP_OPEN lets tests stand in for `open`. A shipped release
+    // must not honour it: the environment is not a trusted way to choose
+    // what runs after an update.
+    swap_script_with(swap, !crate::updater::RELEASE_BUILD)
+}
+
+fn swap_script_with(swap: &Swap, allow_open_override: bool) -> String {
+    let open_cmd = if allow_open_override {
+        r#"OPEN_CMD="${APATURE_SWAP_OPEN:-/usr/bin/open}""#
+    } else {
+        r#"OPEN_CMD="/usr/bin/open""#
+    };
     format!(
         r#"#!/bin/bash
 # Apature update swap. Written by Apature when it installs an update: it waits
@@ -460,7 +472,7 @@ NEW={new}
 MOUNT={mount}
 WORK={work}
 LOG={log}
-OPEN_CMD="${{APATURE_SWAP_OPEN:-/usr/bin/open}}"
+{open_cmd}
 
 # The app this script replaces is also the terminal that started it for a
 # launch from a shell; a hang-up must not stop the swap.
@@ -538,6 +550,7 @@ exit 0
         work = shell_quote(&swap.work.to_string_lossy()),
         log = shell_quote(&swap.log.to_string_lossy()),
         wait = QUIT_WAIT_TENTHS,
+        open_cmd = open_cmd,
     )
 }
 
@@ -654,6 +667,23 @@ mod tests {
             "{script}"
         );
         assert!(script.contains(r#"rm -rf "$WORK""#), "{script}");
+    }
+
+    #[test]
+    fn a_release_swap_script_ignores_the_open_override() {
+        let swap = Swap {
+            pid: 4242,
+            target: PathBuf::from("/Applications/Apature.app"),
+            staged: PathBuf::from("/tmp/apature-update-4242/Apature.app"),
+            mount: PathBuf::from("/tmp/apature-update-4242/mnt"),
+            work: PathBuf::from("/tmp/apature-update-4242"),
+            log: PathBuf::from("/Users/me/Library/Apature.log"),
+        };
+        let release = swap_script_with(&swap, false);
+        assert!(release.contains(r#"OPEN_CMD="/usr/bin/open""#), "{release}");
+        assert!(!release.contains("APATURE_SWAP_OPEN"), "{release}");
+        let test = swap_script_with(&swap, true);
+        assert!(test.contains("APATURE_SWAP_OPEN"), "{test}");
     }
 
     /// Runs the real script over fake bundles: the old app is replaced in
